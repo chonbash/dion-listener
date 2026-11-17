@@ -4,11 +4,12 @@
 import { mkdirSync } from 'node:fs';
 import { config, resolveMeetingDir } from './src/lib/config.mjs';
 import { createJournal } from './src/lib/journal.mjs';
-import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, startParticipantWatch, JoinFailed } from './src/browser.mjs';
+import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, startParticipantWatch, getMeetingTitle, JoinFailed } from './src/browser.mjs';
 import { createSegmenter } from './src/segmenter.mjs';
 import { createTranscriber } from './src/transcriber.mjs';
 import { createSpeaker } from './src/speaker.mjs';
 import { createExtractor } from './src/extractor.mjs';
+import { createChronicler } from './src/chronicler.mjs';
 import { createRender } from './src/render.mjs';
 
 const log = (msg) => console.log(`[listener] ${msg}`);
@@ -52,6 +53,12 @@ const extractor = createExtractor({
   journal,
   log: (msg) => console.log(`[extractor] ${msg}`),
 });
+// Цель встречи и хронология (история 2.3, AD-5): goal.set / topic.started / highlight.added.
+const chronicler = createChronicler({
+  config,
+  journal,
+  log: (msg) => console.log(`[chronicler] ${msg}`),
+});
 
 // Единственный выход из встречи: meeting.left пишется один раз и только после meeting.joined,
 // уже после того, как распознаны последние фразы; финальные файлы перестраивает render
@@ -93,6 +100,14 @@ async function flushExtractor() {
   ]);
 }
 
+// Последняя цель и хронология при выходе: не дольше 4 с (выход не должен висеть).
+async function flushChronicler() {
+  await Promise.race([
+    chronicler.flush(),
+    new Promise((resolve) => setTimeout(resolve, 4000)),
+  ]);
+}
+
 // Единственный порядок выхода: сначала закрыться самим (stopping), затем отдать
 // незаконченную фразу и распознать очереди, закрыть открытые интервалы говорящего
 // и решить последние фразы, потом писать meeting.left и перестроить файлы.
@@ -111,6 +126,7 @@ function shutdown(reason) {
       flushSpeakers?.();
       await drainSpeaker();
       await flushExtractor();
+      await flushChronicler();
       finish(reason);
       render.renderNow();
       if (handle) await leaveMeeting(handle);
@@ -149,10 +165,18 @@ try {
   throw err;
 }
 
+// Название встречи в DION (история 2.3, FR-10): видно ли его гостю; не удалось — null.
+const title = await getMeetingTitle(handle, config.room);
+
 // meeting.joined — только если в восстановленном журнале его ещё нет.
 if (!journal.events().some((e) => e.type === 'meeting.joined')) {
-  journal.append('meeting.joined', { room: config.room, guestName: config.GUEST_NAME });
+  journal.append('meeting.joined', {
+    room: config.room,
+    guestName: config.GUEST_NAME,
+    ...(title ? { title } : {}),
+  });
 }
+if (title) log(`название встречи: ${title}`);
 
 // Сегментация звука в памяти: PCM не пишется ни в файл, ни в журнал (AD-7).
 // Каждая фраза идёт в transcriber: asr → phrase.recognized (AD-9 — сбои в журнал).
