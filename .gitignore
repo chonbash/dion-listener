@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+
+# Synology Drive
+@eaDir/
+#recycle/
+*.syncing
+
+# Результаты прогонов
+out/
+
+# Node
+node_modules/
+
+# BMAD Method и скиллы агентов — локальный инструментарий
+_bmad/
+.claude/skills/
+.claude/settings.local.json
