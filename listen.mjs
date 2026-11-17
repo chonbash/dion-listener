@@ -6,6 +6,8 @@ import { config, resolveMeetingDir } from './src/lib/config.mjs';
 import { createJournal } from './src/lib/journal.mjs';
 import { joinMeeting, leaveMeeting, startAudioCapture, JoinFailed } from './src/browser.mjs';
 import { createSegmenter } from './src/segmenter.mjs';
+import { createTranscriber } from './src/transcriber.mjs';
+import { createRender } from './src/render.mjs';
 
 const log = (msg) => console.log(`[listener] ${msg}`);
 // Подробный лог сегментации — по флагу окружения (гудит только в отладке).
@@ -26,27 +28,63 @@ mkdirSync(meetingDir, { recursive: true });
 log(`каталог встречи: ${meetingDir}`);
 log(resumed ? 'продолжаю прерванную встречу' : 'новая встреча');
 const journal = createJournal(meetingDir);
+const transcriber = createTranscriber({
+  config,
+  journal,
+  log: (msg) => console.log(`[transcriber] ${msg}`),
+});
+const render = createRender({
+  journal,
+  dir: meetingDir,
+  log: (msg) => console.log(`[render] ${msg}`),
+});
 
-// Единственный выход из встречи: meeting.left пишется один раз и только после meeting.joined.
+// Единственный выход из встречи: meeting.left пишется один раз и только после meeting.joined,
+// уже после того, как распознаны последние фразы; финальные файлы перестраивает render
+// по событию meeting.left (или renderNow при входе без встречи).
 let left = false;
-let segmenter = null; // создаётся после входа; отдаёт незаконченную фразу при выходе
 function finish(reason) {
   if (left) return;
-  if (segmenter) segmenter.flush();
   const joined = journal.events().some((e) => e.type === 'meeting.joined');
   if (joined) {
     journal.append('meeting.left', { reason });
     left = true;
+  } else {
+    render.renderNow();
   }
 }
 
-// Останов по сигналу: фиксируем причину выхода и выходим с кодом 0.
+// Распознать оставшиеся фразы, но не дольше 15 с (выход не должен висеть).
+async function drainTranscriber() {
+  await Promise.race([
+    transcriber.drain(),
+    new Promise((resolve) => setTimeout(resolve, 15000)),
+  ]);
+}
+
+// Единственный порядок выхода: сначала отдать незаконченную фразу и распознать очереди,
+// затем писать meeting.left и перестроить файлы. Повторный вызов ждёт тот же промис.
 let handle = null;
+let seg = null; // создаётся после входа; отдаёт незаконченную фразу при выходе
+let shutdownPromise = null;
+function shutdown(reason) {
+  if (!shutdownPromise) {
+    shutdownPromise = (async () => {
+      seg?.flush();
+      await drainTranscriber();
+      finish(reason);
+      render.renderNow();
+      if (handle) await leaveMeeting(handle);
+    })();
+  }
+  return shutdownPromise;
+}
+
+// Останов по сигналу: фиксируем причину выхода и выходим с кодом 0.
 for (const signal of ['SIGTERM', 'SIGINT']) {
   process.on(signal, async () => {
     log(`получен ${signal}`);
-    finish('signal');
-    if (handle) await leaveMeeting(handle);
+    await shutdown('signal');
     process.exit(0);
   });
 }
@@ -67,12 +105,11 @@ if (!journal.events().some((e) => e.type === 'meeting.joined')) {
 }
 
 // Сегментация звука в памяти: PCM не пишется ни в файл, ни в журнал (AD-7).
-// Распознавание фраз — в истории 1.4; пока только лог.
-const seg = createSegmenter({
+// Каждая фраза идёт в transcriber: asr → phrase.recognized (AD-9 — сбои в журнал).
+seg = createSegmenter({
   log: segLog,
-  onPhrase: (p) => log(`фраза ${p.start}–${p.end}, ${Math.round(p.pcm.length / 16)} мс`),
+  onPhrase: (p) => transcriber.push(p),
 });
-segmenter = seg;
 await startAudioCapture(handle, (samples, tEnd) => {
   try {
     seg.push(samples, tEnd);
@@ -84,7 +121,5 @@ log(`СЛУШАЮ, секунд: ${config.LISTEN_SECONDS}`);
 
 await handle.page.waitForTimeout(config.LISTEN_SECONDS * 1000);
 
-seg.flush();
-finish('timeout');
-await leaveMeeting(handle);
-log('готово: events.jsonl');
+await shutdown('timeout');
+log('готово: events.jsonl, transcript.md, protocol.md');
