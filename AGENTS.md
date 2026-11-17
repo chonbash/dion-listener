@@ -34,6 +34,9 @@
 ## Известные ловушки
 
 - Не убирай подмену `userAgent` в контексте Playwright: DION отклоняет `HeadlessChrome` как неподдерживаемый браузер.
-- `page.goto: net::ERR_CONNECTION_CLOSED` на dion.vc из контейнера — это локальный прокси `xray` (`127.0.0.1:8001`) на хосте разработчика: он сбрасывает dion.vc, а Docker Desktop гонит трафик контейнеров через него. Не правь код — нужно исключение для dion.vc в прокси или в настройках прокси Docker Desktop.
+- У кнопок панели DION нет `aria-label` — ищи по `id`: `#btn-microphone-off`, `#btn-camera-off`, `#btn-screensharing-off`. Счётчик участников — текст у кнопки `aria-label="Список участников"`. Гость входит с выключенным микрофоном.
+- Запускай контейнеры с `--shm-size=1g`: на стандартных 64 МБ `/dev/shm` Chromium падает с `Target crashed`.
+- `opencode run` запускай с `</dev/null` и сторожем (`perl -e 'alarm 900; exec @ARGV' opencode run ...`): при открытом stdin без терминала он ждёт EOF и висит без запросов к модели.
+- `page.goto: net::ERR_CONNECTION_CLOSED` на dion.vc из контейнера — это локальный прокси `xray` (`127.0.0.1:8001`) на хосте разработчика: Docker Desktop гонит трафик контейнеров через него, а плечо `proxy-ru` сбрасывает dion.vc. Не правь код: в `~/.config/vpn/xray.json` первым правилом стоит `domain:dion.vc → direct` — проверь, что оно на месте.
 
 <!-- /bmad:context -->
