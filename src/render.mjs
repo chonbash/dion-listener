@@ -1,0 +1,156 @@
+// Рендер (src/render.mjs): состояние встречи → transcript.md и protocol.md (AD-10).
+// Единственный код, формирующий эти файлы; состояние берёт только из свёртки src/lib/state.mjs (AD-11).
+// Перестраивает оба файла целиком по подписке на журнал; пишет атомарно: временный файл + rename.
+import { renameSync, writeFileSync } from 'node:fs';
+import { reduce } from './lib/state.mjs';
+
+// Значение → ячейка markdown-таблицы: без труб и переносов.
+function cell(value) {
+  return String(value ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
+// epoch ms → «HH:MM:SS» локального времени (для расшифровки).
+function fmtTime(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+// epoch ms → «DD.MM.YYYY, HH:MM» (дата встречи в заголовках).
+function fmtDate(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()}, ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// Длительность встречи в виде «1 ч 05 мин» или «42 мин».
+function fmtDuration(ms) {
+  const totalMin = Math.max(0, Math.round(ms / 60000));
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return h ? `${h} ч ${String(m).padStart(2, '0')} мин` : `${m} мин`;
+}
+
+// transcript.md: заголовок, дата, по фразе на строку с временем от joinedAt.
+function renderTranscript(state) {
+  const lines = [
+    `# Расшифровка встречи ${state.room ?? '—'}`,
+    '',
+    `Дата: ${fmtDate(state.joinedAt ?? state.phrases[0]?.start ?? Date.now())}`,
+    '',
+  ];
+  // Время фразы — локальное время начала фразы.
+  for (const p of state.phrases) {
+    const time = state.joinedAt === null && state.phrases[0]?.start === undefined
+      ? '--:--:--'
+      : fmtTime(p.start);
+    const inferred = p.speakerSource === 'inferred' ? ' (предп.)' : '';
+    lines.push(`**[${time}] ${p.speaker ?? '—'}${inferred}:** ${p.text}`);
+  }
+  if (!state.phrases.length) {
+    lines.push('Фраз пока нет.');
+  }
+  return lines.join('\n') + '\n';
+}
+
+// protocol.md: цель, задачи, хронология, журнал команд, сбои моделей. Только Markdown (FR-15).
+function renderProtocol(state) {
+  const started = state.joinedAt ?? state.phrases[0]?.start ?? null;
+  const date = started === null ? '—' : fmtDate(started);
+  const duration = started !== null && state.leftAt !== null ? fmtDuration(state.leftAt - started) : '—';
+  const lines = [
+    `# Протокол встречи ${state.room ?? '—'}`,
+    '',
+    `Дата: ${date} · Длительность: ${duration}`,
+    '',
+    '## Цель встречи',
+    '',
+    state.goal ?? 'не определена',
+    '',
+    '## Задачи',
+    '',
+  ];
+  if (state.tasks.size) {
+    lines.push('| Суть | Ответственный | Срок | Тип |', '| --- | --- | --- | --- |');
+    for (const task of state.tasks.values()) {
+      const kind = task.origin === 'manual' ? 'ручная' : 'авто';
+      lines.push(`| ${cell(task.text)} | ${cell(task.owner)} | ${cell(task.due)} | ${kind} |`);
+    }
+  } else {
+    lines.push('Задач пока нет.');
+  }
+  lines.push(
+    '',
+    '## Хронология',
+    '',
+    'пока нет',
+    '',
+    '## Журнал команд',
+    '',
+  );
+  if (state.commands.length) {
+    for (const ev of state.commands) {
+      if (ev.type === 'command.recognized') {
+        lines.push(`- [${fmtTime(ev.t)}] распознана: ${ev.text ?? ''} (${ev.action ?? ''})`);
+      } else {
+        lines.push(`- [${fmtTime(ev.t)}] отклонена: ${ev.text ?? ''} (${ev.reason ?? ''})`);
+      }
+    }
+  } else {
+    lines.push('команд не было');
+  }
+  if (state.errors.length) {
+    // Сбои моделей: количество по ролям (asr / llm).
+    const byRole = {};
+    for (const ev of state.errors) {
+      const role = ev.role ?? '—';
+      byRole[role] = (byRole[role] ?? 0) + 1;
+    }
+    lines.push('', '## Сбои моделей', '');
+    for (const [role, count] of Object.entries(byRole)) {
+      lines.push(`- ${role}: ${count}`);
+    }
+  }
+  return lines.join('\n') + '\n';
+}
+
+export function createRender({ journal, dir, log }) {
+  // Атомарная запись: во временный файл и переименованием на место.
+  function writeAtomic(name, content) {
+    const tmp = `${dir}/${name}.${process.pid}.tmp`;
+    writeFileSync(tmp, content);
+    renameSync(tmp, `${dir}/${name}`);
+  }
+
+  // Полная перестройка обоих файлов из свёртки журнала (AD-10, AD-11).
+  function renderNow() {
+    const state = reduce(journal.events());
+    writeAtomic('transcript.md', renderTranscript(state));
+    writeAtomic('protocol.md', renderProtocol(state));
+  }
+
+  // Перестраиваем на значимых событиях; на прочие (speaker.active, phrase от других) — не тратимся.
+  const RENDER_TYPES = new Set([
+    'phrase.recognized',
+    'speaker.resolved',
+    'task.extracted',
+    'task.updated',
+    'task.added',
+    'goal.set',
+    'command.recognized',
+    'command.rejected',
+    'meeting.joined',
+    'meeting.left',
+    'model.error',
+  ]);
+  journal.subscribe('*', (event) => {
+    if (!RENDER_TYPES.has(event.type)) return;
+    try {
+      renderNow();
+    } catch (err) {
+      log(`ошибка записи файлов: ${err.message}`);
+    }
+  });
+
+  return { renderNow };
+}
