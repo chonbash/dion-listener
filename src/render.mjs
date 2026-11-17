@@ -39,13 +39,14 @@ function renderTranscript(state) {
     `Дата: ${fmtDate(state.joinedAt ?? state.phrases[0]?.start ?? Date.now())}`,
     '',
   ];
-  // Время фразы — локальное время начала фразы.
+  // Время фразы — локальное время начала фразы. Между фразами пустая строка:
+  // иначе Markdown склеивает соседние строки в один абзац.
   for (const p of state.phrases) {
     const time = state.joinedAt === null && state.phrases[0]?.start === undefined
       ? '--:--:--'
       : fmtTime(p.start);
     const inferred = p.speakerSource === 'inferred' ? ' (предп.)' : '';
-    lines.push(`**[${time}] ${p.speaker ?? '—'}${inferred}:** ${p.text}`);
+    lines.push(`**[${time}] ${p.speaker ?? '—'}${inferred}:** ${p.text}`, '');
   }
   if (!state.phrases.length) {
     lines.push('Фраз пока нет.');
