@@ -15,6 +15,10 @@ const MIN_OVERLAP_RATIO = 0.5;
 const SECOND_NAME_RATIO = 0.5;
 // Сколько предыдущих реплик показывать llm в выводе по смыслу.
 const CONTEXT_PHRASES = 6;
+// Вывод по смыслу начинаем, только если в очереди меньше 3 фраз (NFR-5): иначе не копить отставание.
+const MAX_LLM_QUEUE = 3;
+// Ждущие фразы старше end + этого срока больше никому не интересны — удалять из pending.
+const PENDING_MAX_AGE_MS = 60000;
 
 // Схема ответа llm: имя из списка известных или null.
 const SPEAKER_SCHEMA = {
@@ -86,13 +90,21 @@ export function createSpeaker({ config, journal, log }) {
         journal.append('speaker.resolved', { phraseT: phrase.t, name: outcome.name, source: 'indicator' });
         log(`индикатор: ${outcome.name} (${phrase.text.slice(0, 60)})`);
       } else if (now >= phrase.deadline) {
-        phrase.inflight = true; // вывод по смыслу берёт фразу на себя
-        enqueueInference(phrase);
+        if (llmQueue.length >= MAX_LLM_QUEUE) {
+          // Очередь llm занята — фраза закрывается без события (NFR-5).
+          phrase.done = true;
+          log(`пропуск вывода: очередь llm занята (${phrase.text.slice(0, 60)})`);
+        } else {
+          phrase.inflight = true; // вывод по смыслу берёт фразу на себя
+          enqueueInference(phrase);
+        }
       }
     }
-    // Убрать закрытые (решённые по индикатору или завершившие вывод по смыслу).
+    // Убрать закрытые (решённые по индикатору или завершившие вывод по смыслу)
+    // и устаревшие: просроченные end + PENDING_MAX_AGE_MS фраз больше не решаем.
     for (let i = pending.length - 1; i >= 0; i--) {
-      if (pending[i].done) pending.splice(i, 1);
+      const phrase = pending[i];
+      if (phrase.done || now - phrase.end > PENDING_MAX_AGE_MS) pending.splice(i, 1);
     }
   }
 
@@ -122,11 +134,20 @@ export function createSpeaker({ config, journal, log }) {
 
   async function runLlmQueue() {
     llmRunning = true;
-    while (llmQueue.length) {
-      const phrase = llmQueue.shift();
-      await inferSpeaker(phrase);
+    try {
+      while (llmQueue.length) {
+        const phrase = llmQueue.shift();
+        try {
+          await inferSpeaker(phrase);
+        } catch (err) {
+          // Ошибка одной фразы не останавливает очередь (AD-9 — без повторов).
+          log(`ошибка вывода по смыслу: ${err.message}`);
+          phrase.done = true;
+        }
+      }
+    } finally {
+      llmRunning = false; // очередь завершена по любой причине
     }
-    llmRunning = false;
   }
 
   // Вывод по смыслу через llm: известные имена + соседние реплики → speaker.resolved source 'inferred'.

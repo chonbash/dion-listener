@@ -1,11 +1,17 @@
 // Конфигурация агента: только переменные окружения (AD-4, Соглашения).
 // Модели задаются здесь явными идентификаторами с версией — в рантайме не выбираются.
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
+import { readEvents } from './journal.mjs';
 
 // Локальное время Node в виде YYYYMMDD-HHMM (для имени каталога встречи).
 function stamp(now) {
   const p = (n) => String(n).padStart(2, '0');
   return `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}`;
+}
+
+// Экранирует комнату для RegExp (имена комнат могут содержать спецсимволы).
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 const ROOM_URL = process.env.ROOM_URL || 'https://dion.vc/event/dvzhdanov-1';
@@ -30,6 +36,8 @@ export const config = {
   LISTEN_SECONDS: Number(process.env.LISTEN_SECONDS || 0),
   // Сколько секунд ждать после ухода последнего участника (остался только бот).
   ALONE_SECONDS: Number(process.env.ALONE_SECONDS || 60),
+  // Сколько секунд ждать, если с момента входа в комнате никого, кроме бота, так и не было.
+  EMPTY_SECONDS: Number(process.env.EMPTY_SECONDS || 900),
   OUT_ROOT,
   room,
   // Текст ошибки парсинга ROOM_URL (null, если ссылка корректна).
@@ -39,42 +47,67 @@ export const config = {
 };
 
 // Продолжение прерванной встречи (AD-2): ищет в OUT_ROOT каталоги
-// <YYYYMMDD-HHMM>-<room> для этой комнаты и берёт самый поздний по имени.
-// Если в его events.jsonl есть meeting.joined и нет meeting.left — возвращает его,
+// <YYYYMMDD-HHMM>-<room> или <YYYYMMDD-HHMM>-<room>-<суффикс> для этой комнаты
+// (имя сопоставляется строго, endsWith не годится) и берёт самый поздний:
+// сначала по базовому имени, затем по числовому суффиксу.
+// Если в его events.jsonl есть meeting.joined и нет meeting.left — возвращает его.
+// Если последний каталог завершён (есть meeting.left), но совпадает с config.meetingDir
+// (новый запуск в ту же минуту) — возвращает свободный вариант с суффиксом (-2, -3, …),
 // иначе — config.meetingDir (новая встреча).
 export function resolveMeetingDir(cfg) {
-  const prefix = `-${cfg.room}`;
-  const re = /^\d{8}-\d{4}/;
+  // Строгое имя каталога встречи этой комнаты: <YYYYMMDD-HHMM>-<room>(-<суффикс>)?.
+  const nameRe = new RegExp(`^\\d{8}-\\d{4}-${escapeRe(cfg.room)}(-\\d+)?$`);
+  // Разбить имя на базовую часть <YYYYMMDD-HHMM>-<room> и числовой суффикс
+  // (без суффикса — 1). Суффикс отсекаем по точному префиксу комнаты: комната сама
+  // может кончаться числом («room1»), по регэкспу её не отделить от «room1-2».
+  const baseSuffix = `-${cfg.room}`;
+  function splitName(name) {
+    if (name.endsWith(baseSuffix)) return [name, 1];
+    const m = new RegExp(`^\\d{8}-\\d{4}-${escapeRe(cfg.room)}-(\\d+)$`).exec(name);
+    return m ? [name.slice(0, m.index), Number(m[1])] : [name, 1];
+  }
   let candidates = [];
   try {
     candidates = readdirSync(cfg.OUT_ROOT, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && re.test(d.name) && d.name.endsWith(prefix))
-      .map((d) => d.name)
-      .sort();
+      .filter((d) => d.isDirectory() && nameRe.test(d.name))
+      .map((d) => d.name);
   } catch {
     // Нет каталога OUT_ROOT — встреча новая.
     return cfg.meetingDir;
   }
+  // Порядок: базовое имя (YYYYMMDD-HHMM-<room>), затем числовой суффикс.
+  candidates.sort((a, b) => {
+    const [baseA, suffixA] = splitName(a);
+    const [baseB, suffixB] = splitName(b);
+    return baseA < baseB ? -1 : baseA > baseB ? 1 : suffixA - suffixB;
+  });
+  // Каталог встречи: журнал читаем только через readEvents (AD-11).
+  // Каталог без events.jsonl (создан, а вход не состоялся) — завершённый, встреча не состоялась.
+  const status = (name) => {
+    const events = readEvents(`${cfg.OUT_ROOT}/${name}`);
+    return {
+      name,
+      joined: events.some((e) => e.type === 'meeting.joined'),
+      left: events.some((e) => e.type === 'meeting.left'),
+    };
+  };
+  const unfinished = (st) => st.joined && !st.left;
+  // Самое позднее незавершённое событие (AD-2): из всех каталогов этой комнаты —
+  // на случай, когда прошлая встреча оборвалась в каталоге с суффиксом, а позже
+  // в OUT_ROOT появились завершённые каталоги.
+  const open = candidates.map(status).filter(unfinished).pop();
+  if (open) return `${cfg.OUT_ROOT}/${open.name}`;
+  // Самый поздний каталог завершён, но совпадает с именем новой встречи по базовому
+  // имени (запуск в ту же минуту, в том числе когда latest — уже суффикс прошлой
+  // chain'ы): берём первый свободный суффикс -2, -3, …, иначе новая встреча пишется
+  // поверх прошлой.
   const latest = candidates[candidates.length - 1];
-  if (!latest) return cfg.meetingDir;
-  const dir = `${cfg.OUT_ROOT}/${latest}`;
-  const file = `${dir}/events.jsonl`;
-  if (!existsSync(file)) return cfg.meetingDir;
-  let joined = false;
-  let left = false;
-  try {
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        const type = JSON.parse(line)?.type;
-        if (type === 'meeting.joined') joined = true;
-        if (type === 'meeting.left') left = true;
-      } catch {
-        // повреждённая строка — пропускаем
-      }
+  const baseName = splitName(latest)[0];
+  if (baseName === cfg.meetingDir.slice(cfg.OUT_ROOT.length + 1)) {
+    for (let n = 2; ; n++) {
+      const name = `${baseName}-${n}`;
+      if (!existsSync(`${cfg.OUT_ROOT}/${name}`)) return `${cfg.OUT_ROOT}/${name}`;
     }
-  } catch {
-    return cfg.meetingDir;
   }
-  return joined && !left ? dir : cfg.meetingDir;
+  return cfg.meetingDir;
 }

@@ -18,7 +18,7 @@ function silenceWav(path) {
   writeFileSync(path, buf);
 }
 
-// Вход гостем: возвращает {browser, context, page, shot} или кидает JoinFailed.
+// Вход гостем: возвращает {browser, context, page, shot, onGone} или кидает JoinFailed.
 // log — функция (msg) => void для логов модуля.
 // opts.fakeAudioPath — WAV для «виртуального микрофона» вместо тишины (говорун, история 1.3).
 export async function joinMeeting(config, log, opts = {}) {
@@ -64,8 +64,15 @@ export async function joinMeeting(config, log, opts = {}) {
 
   // Гостевой вход: заполняем видимые текстовые поля именем и жмём кнопку входа.
   for (let attempt = 0; attempt < 6; attempt++) {
-    const joined = await page.evaluate(() =>
-      [...document.querySelectorAll('audio')].some((a) => a.srcObject && a.srcObject.getAudioTracks().length));
+    // Контекст страницы мог смениться при переходе DION — evaluate тогда кидает;
+    // считаем «не вошли» и продолжаем попытки.
+    let joined = false;
+    try {
+      joined = await page.evaluate(() =>
+        [...document.querySelectorAll('audio')].some((a) => a.srcObject && a.srcObject.getAudioTracks().length));
+    } catch {
+      joined = false;
+    }
     if (joined) break;
     const inputs = page.locator('input[type="text"]:visible, input:not([type]):visible');
     for (let i = 0; i < await inputs.count(); i++) {
@@ -93,7 +100,22 @@ export async function joinMeeting(config, log, opts = {}) {
   }
 
   await shot(page, 'listening');
-  return { browser, context, page, shot };
+
+  // Смерть браузера: закрытие страницы, падение страницы или обрыв связи с браузером.
+  // onGone(cb) — подписка; cb вызывается ровно один раз на первое событие.
+  function onGone(cb) {
+    let fired = false;
+    const fire = () => {
+      if (fired) return;
+      fired = true;
+      cb();
+    };
+    page.on('close', fire);
+    page.on('crash', fire);
+    browser.on('disconnected', fire);
+  }
+
+  return { browser, context, page, shot, onGone };
 }
 
 // Наблюдение за индикатором говорящего DION (история 1.5).
@@ -102,20 +124,54 @@ export async function joinMeeting(config, log, opts = {}) {
 // через ~1,5–2 с после конца речи. Опрос делает сама страница setInterval 250 мс —
 // Node не вызывает page.evaluate в цикле (частый evaluate роняет Chromium).
 // guestName (имя самого бота) игнорируется.
-// onInterval({name, start, end}) — интервал, когда рамка погасла (end = Date.now() в Node).
+// onInterval({name, start, end}) — интервал, когда рамка погасла (end = время страницы).
+// Длинный монолог (дольше 4000 мс) режется в Node на куски: по следующему 'start'/'stop'
+// или раз в секунду, чтобы speaker получал интервалы, не дожидаясь конца речи.
 // Возвращает { flushSpeakers } — flushSpeakers() закрывает открытые интервалы при выходе.
 export async function startSpeakerWatch(handle, guestName, onInterval, log = () => {}) {
-  // Открытые интервалы в Node: имя → время появления рамки (epoch ms).
+  // Открытые интервалы в Node: имя → время появления рамки (epoch ms, часы страницы).
   const active = new Map();
+  // Начало текущего (возможно уже отрезанного) куска: имя → epoch ms.
+  const chunkStart = new Map();
+  let sliceTimer = null;
 
-  await handle.page.exposeFunction('__dionSpeaker', (name, kind) => {
+  // Закрыть кусок имени [chunkStart, now] и начать следующий с start = now.
+  function cutChunk(name, now) {
+    const start = chunkStart.get(name);
+    if (start === undefined || now <= start) return;
+    onInterval({ name, start, end: now });
+    chunkStart.set(name, now);
+  }
+
+  // Раз в секунду резать монологи дольше 4000 мс (NFR-5: speaker не ждёт конца речи).
+  function ensureSliceTimer() {
+    if (sliceTimer !== null) return;
+    // Не unref: в этом окружении unref-интервалы почти не срабатывают (см. src/speaker.mjs).
+    sliceTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [name, start] of chunkStart) {
+        if (now - start > 4000) cutChunk(name, now);
+      }
+    }, 1000);
+  }
+
+  // Часы страницы и Node — одни системные часы (один контейнер); время звука
+  // (startAudioCapture) тоже берётся из страницы без пересчёта — перевод не нужен.
+  await handle.page.exposeFunction('__dionSpeaker', (name, kind, pageNow) => {
+    const now = typeof pageNow === 'number' ? pageNow : Date.now();
     if (kind === 'start') {
-      active.set(name, Date.now());
+      if (active.has(name)) return; // дубль start без stop — игнорируем
+      active.set(name, now);
+      chunkStart.set(name, now);
+      ensureSliceTimer();
     } else if (kind === 'stop') {
       const start = active.get(name);
       if (start === undefined) return; // stop без start — интервал неизвестен
       active.delete(name);
-      onInterval({ name, start, end: Date.now() });
+      // Монолог мог быть уже порезан: закрываем накопленный кусок от начала куска,
+      // иначе остаток накроет уже отданные куски (двойной счёт).
+      onInterval({ name, start: chunkStart.get(name) ?? start, end: now });
+      chunkStart.delete(name);
     }
   });
 
@@ -139,8 +195,8 @@ export async function startSpeakerWatch(handle, guestName, onInterval, log = () 
       } catch {
         return; // DOM перестроился — дождёмся следующего опроса
       }
-      for (const name of names) if (!prev.has(name)) window.__dionSpeaker(name, 'start');
-      for (const name of prev) if (!names.has(name)) window.__dionSpeaker(name, 'stop');
+      for (const name of names) if (!prev.has(name)) window.__dionSpeaker(name, 'start', Date.now());
+      for (const name of prev) if (!names.has(name)) window.__dionSpeaker(name, 'stop', Date.now());
       prev = names;
     }, 250);
     return true;
@@ -155,18 +211,23 @@ export async function startSpeakerWatch(handle, guestName, onInterval, log = () 
   }
 
   return {
-    // Закрыть все открытые интервалы текущим временем (для выхода).
+    // Закрыть все открытые интервалы текущим временем и остановить нарезку монологов (для выхода).
     flushSpeakers() {
+      if (sliceTimer !== null) {
+        clearInterval(sliceTimer);
+        sliceTimer = null;
+      }
       const now = Date.now();
       for (const [name, start] of active) onInterval({ name, start, end: now });
       active.clear();
+      chunkStart.clear();
     },
   };
 }
 
 // Наблюдение за числом участников DION (история 1.6, FR-3).
 // Число участников — бейдж рядом с кнопкой aria-label="Список участников": в DOM это
-// элемент-обёртка этой кнопки (родитель или ближайший предок), чей innerText — число,
+// листовой элемент среди потомков до 3 предков кнопки, чей innerText целиком — число,
 // например «2». Число включает самого бота. Опрос делает сама страница setInterval
 // 2000 мс — Node не вызывает page.evaluate в цикле (частый evaluate роняет Chromium).
 // onCount(n) — каждое изменение числа; 0 — страница закрылась или DION выкинул бота
@@ -178,17 +239,20 @@ export async function startParticipantWatch(handle, onCount, log = () => {}) {
     if (window.__dionCountWatch) return false; // уже запущен
     window.__dionCountWatch = true;
     let prev = null;
-    // Число участников: от кнопки подняться до 3 предков и взять первое целое из innerText.
+    // Число участников — текст элемента-бейджа: среди потомков до 3 предков кнопки
+    // ищем листовой элемент (без дочерних), чей innerText целиком — число; берём первое.
     const countOf = () => {
       const btn = document.querySelector('button[aria-label="Список участников"]');
       if (!btn) return null;
       let node = btn.parentElement;
       for (let depth = 0; node && depth < 3; depth++) {
-        const m = /\d+/.exec(node.innerText || '');
-        if (m) return parseInt(m[0], 10);
+        const badge = [...node.querySelectorAll('*')].find(
+          (el) => !el.children.length && /^\d+$/.test((el.innerText || '').trim()),
+        );
+        if (badge) return parseInt(badge.innerText.trim(), 10);
         node = node.parentElement;
       }
-      return null;
+      return null; // бейдж не найден — как раньше: null, число не сообщаем
     };
     setInterval(() => {
       let n = null;
@@ -276,15 +340,16 @@ registerProcessor('pcm-chunker', PcmChunker);
 
 // Захват звука встречи: первый <audio> с аудиодорожками в srcObject → чанки Int16 16 кГц в Node.
 // Звук не пишется ни в файл, ни в журнал (AD-7): чанки только в памяти, через callback.
-// onPcm(samples: Int16Array, tEnd: number) — tEnd = Date.now() в момент получения чанка.
+// onPcm(samples: Int16Array, tEnd: number) — tEnd = время конца чанка по часам страницы
+// (те же часы, что у индикатора говорящего), а не Date.now() в Node.
 export async function startAudioCapture(handle, onPcm) {
-  // Приём чанков из страницы: base64 от Int16 → Int16Array, время конца чанка фиксируем здесь.
+  // Приём чанков из страницы: base64 от Int16 → Int16Array; время конца чанка берём из страницы.
   // Копируем в свой Int16Array: буфер маленького base64 лежит в общем пуле Node, .buffer — чужая память.
-  await handle.page.exposeFunction('__dionPcm', (b64) => {
+  await handle.page.exposeFunction('__dionPcm', (b64, tEnd) => {
     const buf = Buffer.from(b64, 'base64');
     const samples = new Int16Array(buf.length / 2);
     for (let i = 0; i < samples.length; i++) samples[i] = buf.readInt16LE(i * 2);
-    onPcm(samples, Date.now());
+    onPcm(samples, typeof tEnd === 'number' ? tEnd : Date.now());
   });
 
   const started = await handle.page.evaluate(async (workletCode) => {
@@ -293,6 +358,8 @@ export async function startAudioCapture(handle, onPcm) {
     if (!audio) return false;
 
     const ctx = new AudioContext({ sampleRate: 16000 });
+    // Часы чанков — часы страницы: base = wall-clock страницы в момент старта контекста.
+    const base = Date.now() - ctx.currentTime * 1000;
     const url = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
     await ctx.audioWorklet.addModule(url);
     URL.revokeObjectURL(url);
@@ -311,7 +378,8 @@ export async function startAudioCapture(handle, onPcm) {
         const v = Math.max(-1, Math.min(1, f32[i]));
         i16[i] = v < 0 ? v * 32768 : v * 32767;
       }
-      window.__dionPcm(btoa(String.fromCharCode(...new Uint8Array(i16.buffer))));
+      const tEnd = Math.round(base + ctx.currentTime * 1000);
+      window.__dionPcm(btoa(String.fromCharCode(...new Uint8Array(i16.buffer))), tEnd);
     };
     source.connect(worklet);
     await ctx.resume();

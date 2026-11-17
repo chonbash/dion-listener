@@ -124,10 +124,30 @@ export function createRender({ journal, dir, log }) {
   }
 
   // Полная перестройка обоих файлов из свёртки журнала (AD-10, AD-11).
+  // Сбрасывает отложенную перерисовку: всё, что накопилось, будет записано сейчас.
   function renderNow() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
     const state = reduce(journal.events());
     writeAtomic('transcript.md', renderTranscript(state));
     writeAtomic('protocol.md', renderProtocol(state));
+  }
+
+  // Троттлинг (NFR-5): перерисовка не чаще раза в секунду. Первое событие рисует сразу,
+  // следующие в течение секунды откладываются одним таймером на 1000 мс.
+  let timer = null;
+  function scheduleRender() {
+    if (timer !== null) return; // отложенная перерисовка уже запланирована
+    timer = setTimeout(() => {
+      timer = null;
+      try {
+        renderNow();
+      } catch (err) {
+        log(`ошибка записи файлов: ${err.message}`);
+      }
+    }, 1000);
   }
 
   // Перестраиваем на значимых событиях; на прочие (speaker.active, phrase от других) — не тратимся.
@@ -147,7 +167,7 @@ export function createRender({ journal, dir, log }) {
   journal.subscribe('*', (event) => {
     if (!RENDER_TYPES.has(event.type)) return;
     try {
-      renderNow();
+      scheduleRender();
     } catch (err) {
       log(`ошибка записи файлов: ${err.message}`);
     }

@@ -10,6 +10,9 @@ export function reduce(events) {
     phrases: [],
     // id → задача {id, text, owner, due, origin}; неизвестные поля — строка «не указан».
     tasks: new Map(),
+    // Внутренний индекс: t фразы → фраза, чтобы speaker.resolved не искал линейно (NFR-5).
+    // В возвращаемое состояние не входит (см. конец функции).
+    phraseIndex: new Map(),
     goal: null,
     commands: [],
     errors: [],
@@ -27,20 +30,23 @@ export function reduce(events) {
         state.leftAt = ev.t;
         break;
 
-      case 'phrase.recognized':
-        state.phrases.push({
+      case 'phrase.recognized': {
+        const phrase = {
           t: ev.t,
           start: ev.start,
           end: ev.end,
           text: ev.text,
           speaker: null,
           speakerSource: null,
-        });
+        };
+        state.phrases.push(phrase);
+        state.phraseIndex.set(ev.t, phrase);
         break;
+      }
 
       case 'speaker.resolved': {
         // Имя говорящего привязывается к фразе по t события phrase.recognized (AD-8).
-        const phrase = state.phrases.find((p) => p.t === ev.phraseT);
+        const phrase = state.phraseIndex.get(ev.phraseT);
         if (phrase) {
           phrase.speaker = ev.name;
           phrase.speakerSource = ev.source;
@@ -89,5 +95,7 @@ export function reduce(events) {
     }
   }
 
-  return state;
+  // Индекс — служебный: в возвращаемое состояние не попадает (NFR-5).
+  const { phraseIndex, ...result } = state;
+  return result;
 }

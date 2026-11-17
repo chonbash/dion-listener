@@ -3,30 +3,40 @@
 import { appendFileSync, existsSync, readFileSync, mkdirSync } from 'node:fs';
 import { makeEvent } from './events.mjs';
 
+// Прочитать журнал events.jsonl из каталога dir → массив событий (AD-11: единственный
+// способ читать журнал). Файла нет — пустой массив; повреждённые строки пропускаются.
+export function readEvents(dir) {
+  const file = `${dir}/events.jsonl`;
+  if (!existsSync(file)) return [];
+  const all = [];
+  const raw = readFileSync(file, 'utf8');
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      all.push(JSON.parse(line));
+    } catch {
+      console.log('[journal] пропущена повреждённая строка журнала');
+    }
+  }
+  return all;
+}
+
 // Фабрика журнала: открывает (или создаёт) каталог dir и восстанавливает события из events.jsonl.
 export function createJournal(dir) {
   mkdirSync(dir, { recursive: true });
   const file = `${dir}/events.jsonl`;
 
   // Восстановление после перезапуска (AD-2): читаем существующий журнал в память.
-  const all = [];
+  const all = readEvents(dir);
+  // Повреждённый хвост (не кончается '\n') не склеиваем со следующим событием.
   if (existsSync(file)) {
     const raw = readFileSync(file, 'utf8');
-    // Повреждённый хвост (не кончается '\n') не склеиваем со следующим событием.
     if (raw.length && !raw.endsWith('\n')) {
       appendFileSync(file, '\n');
       console.log('[journal] добавлен перевод строки в конец повреждённого журнала');
     }
-    for (const line of raw.split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        all.push(JSON.parse(line));
-      } catch {
-        console.log('[journal] пропущена повреждённая строка журнала');
-      }
-    }
-    console.log(`[journal] восстановлено событий: ${all.length}`);
   }
+  if (all.length) console.log(`[journal] восстановлено событий: ${all.length}`);
 
   // Подписчики: types — массив типов, all — подписка на всё ('*').
   const subs = [];

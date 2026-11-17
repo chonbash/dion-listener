@@ -7,6 +7,7 @@ import { pcmToWav } from './lib/wav.mjs';
 import { transcribe } from './lib/models.mjs';
 
 export function createTranscriber({ config, journal, log }) {
+  const MAX_QUEUE = 20; // не больше 20 нераспознанных фраз (NFR-5)
   const queue = []; // фразы {pcm, start, end}, ещё не распознанные
   let running = false; // очередь обрабатывается — одна фраза за раз
 
@@ -33,15 +34,30 @@ export function createTranscriber({ config, journal, log }) {
 
   async function loop() {
     running = true;
-    while (queue.length) {
-      await process(queue.shift());
+    try {
+      while (queue.length) {
+        try {
+          await process(queue.shift());
+        } catch (err) {
+          // Немодельная ошибка одной фразы не роняет очередь: лог и переход к следующей.
+          log(`ошибка обработки фразы: ${err.message}`);
+        }
+      }
+    } finally {
+      running = false; // цикл завершён по любой причине — очередь свободна
     }
-    running = false;
   }
 
   return {
     // Поставить фразу сегментера {pcm, start, end} в очередь.
     push(phrase) {
+      // Очередь ограничена: при переполнении отбрасываем самую старую фразу (NFR-5).
+      if (queue.length >= MAX_QUEUE) {
+        const dropped = queue.shift();
+        dropped.pcm = null; // звук не хранится (AD-7)
+        journal.append('model.error', { role: 'asr', message: 'очередь распознавания переполнена, фраза пропущена' });
+        log(`очередь распознавания переполнена: пропущена фраза ${dropped.start}–${dropped.end}`);
+      }
       queue.push(phrase);
       if (!running) loop();
     },
