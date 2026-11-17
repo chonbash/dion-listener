@@ -54,11 +54,28 @@ function renderTranscript(state) {
   return lines.join('\n') + '\n';
 }
 
+// Источник цели — по-человечески в скобках (goal.set.source).
+const GOAL_SOURCES = {
+  start: 'прозвучала в начале встречи',
+  title: 'название встречи в DION',
+  inferred: 'выведена из разговора',
+};
+
+// epoch ms → «HH:MM» локального времени (для хронологии).
+function fmtClock(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 // protocol.md: цель, задачи, хронология, журнал команд, сбои моделей. Только Markdown (FR-15).
 function renderProtocol(state) {
   const started = state.joinedAt ?? state.phrases[0]?.start ?? null;
   const date = started === null ? '—' : fmtDate(started);
   const duration = started !== null && state.leftAt !== null ? fmtDuration(state.leftAt - started) : '—';
+  const goal = state.goal
+    ? `${state.goal} (${GOAL_SOURCES[state.goalSource] ?? state.goalSource ?? 'источник не указан'})`
+    : 'не определена';
   const lines = [
     `# Протокол встречи ${state.room ?? '—'}`,
     '',
@@ -66,7 +83,7 @@ function renderProtocol(state) {
     '',
     '## Цель встречи',
     '',
-    state.goal ?? 'не определена',
+    goal,
     '',
     '## Задачи',
     '',
@@ -84,7 +101,29 @@ function renderProtocol(state) {
     '',
     '## Хронология',
     '',
-    'пока нет',
+    '### Темы',
+    '',
+  );
+  if (state.topics.length) {
+    state.topics.forEach((topic, i) => {
+      lines.push(`${i + 1}. ${fmtClock(topic.t)} — ${topic.title}`);
+    });
+  } else {
+    lines.push('пока нет');
+  }
+  lines.push(
+    '',
+    '### Хайлайты',
+    '',
+  );
+  if (state.highlights.length) {
+    for (const h of state.highlights) {
+      lines.push(`- ${fmtClock(h.t)} — ${h.text}`);
+    }
+  } else {
+    lines.push('пока нет');
+  }
+  lines.push(
     '',
     '## Журнал команд',
     '',
@@ -158,6 +197,8 @@ export function createRender({ journal, dir, log }) {
     'task.updated',
     'task.added',
     'goal.set',
+    'topic.started',
+    'highlight.added',
     'command.recognized',
     'command.rejected',
     'meeting.joined',

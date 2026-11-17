@@ -14,6 +14,14 @@ export function reduce(events) {
     // В возвращаемое состояние не входит (см. конец функции).
     phraseIndex: new Map(),
     goal: null,
+    // Источник цели: start | title | inferred (из goal.set).
+    goalSource: null,
+    // Название встречи в DION (из meeting.joined).
+    title: null,
+    // Темы обсуждения: {t, title}.
+    topics: [],
+    // Хайлайты: {t, text}.
+    highlights: [],
     commands: [],
     errors: [],
   };
@@ -23,6 +31,7 @@ export function reduce(events) {
       case 'meeting.joined':
         state.room = ev.room;
         state.guestName = ev.guestName;
+        state.title = ev.title ?? null;
         state.joinedAt = ev.t;
         break;
 
@@ -78,6 +87,15 @@ export function reduce(events) {
 
       case 'goal.set':
         state.goal = ev.goal ?? null;
+        state.goalSource = ev.source ?? null;
+        break;
+
+      case 'topic.started':
+        state.topics.push({ t: ev.t, title: ev.title });
+        break;
+
+      case 'highlight.added':
+        state.highlights.push({ t: ev.t, text: ev.text });
         break;
 
       case 'command.recognized':

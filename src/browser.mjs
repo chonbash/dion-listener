@@ -279,6 +279,45 @@ export async function startParticipantWatch(handle, onCount, log = () => {}) {
   }
 }
 
+// Название встречи в DION: только текст рядом с логотипом в шапке — элемент
+// data-testid="action-copy-link" или его соседи (родитель/соседние элементы).
+// document.title не берём: DION отдаёт там общее «Conference», и оно ложно становится
+// целью встречи. Пустой результат, равный коду комнаты (это просто код комнаты) или
+// общее слово («Conference», «DION», «Видеоконференция», «Встреча») — null; любая ошибка — null.
+export async function getMeetingTitle(handle, room) {
+  try {
+    const title = await handle.page.evaluate((roomCode) => {
+      const norm = (s) => (s || '').trim().replace(/\s+/g, ' ');
+      const generic = /^(conference|dion|видеоконференция|встреча)$/i;
+      const link = document.querySelector('[data-testid="action-copy-link"]');
+      if (link) {
+        // Название — текст родителя кнопки (заголовок рядом с логотипом) или её самого;
+        // если там одно только название — берём его, иначе соседей родителя.
+        const parts = [];
+        const parent = link.parentElement;
+        if (parent) parts.push(norm(parent.innerText));
+        if (link.parentElement) {
+          for (const el of link.parentElement.children) {
+            if (el !== link) parts.push(norm(el.innerText));
+          }
+        }
+        parts.push(norm(link.innerText));
+        for (const text of parts) {
+          if (!text) continue;
+          const lower = text.toLowerCase();
+          if (lower === String(roomCode || '').toLowerCase()) continue;
+          if (generic.test(lower)) continue;
+          return text;
+        }
+      }
+      return null;
+    }, room);
+    return typeof title === 'string' && title.trim() ? title.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 // Выход из встречи: закрыть браузер.
 export async function leaveMeeting(handle) {
   await handle.browser.close().catch(() => {});
