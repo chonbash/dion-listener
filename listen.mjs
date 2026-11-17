@@ -4,7 +4,7 @@
 import { mkdirSync } from 'node:fs';
 import { config, resolveMeetingDir } from './src/lib/config.mjs';
 import { createJournal } from './src/lib/journal.mjs';
-import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, JoinFailed } from './src/browser.mjs';
+import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, startParticipantWatch, JoinFailed } from './src/browser.mjs';
 import { createSegmenter } from './src/segmenter.mjs';
 import { createTranscriber } from './src/transcriber.mjs';
 import { createSpeaker } from './src/speaker.mjs';
@@ -147,11 +147,53 @@ await startAudioCapture(handle, (samples, tEnd) => {
     log(`ошибка speaker.active: ${err.message}`);
   }
 }, log));
-log(`СЛУШАЮ, секунд: ${config.LISTEN_SECONDS}`);
+log(`СЛУШАЮ, секунд: ${config.LISTEN_SECONDS ? config.LISTEN_SECONDS : 'без лимита'}`);
 
-await handle.page.waitForTimeout(config.LISTEN_SECONDS * 1000);
+// Автовыход (история 1.6, FR-3): опрос числа участников делает страница; когда остался
+// только бот (n <= 1), через ALONE_SECONDS выходим сами. Промис ожидания резолвят
+// только таймер одиночества и лимит LISTEN_SECONDS; сигнал завершает процесс своим
+// обработчиком (shutdown('signal') и process.exit).
+let aloneTimer = null;
+const done = new Promise((resolve) => {
+  let resolved = false;
+  const finishOnce = () => {
+    if (resolved) return;
+    resolved = true;
+    resolve();
+  };
 
-await shutdown('timeout');
+  // Число участников включает самого бота: n <= 1 — в комнате только бот.
+  startParticipantWatch(handle, (n) => {
+    if (n <= 1) {
+      if (!aloneTimer) {
+        log(`участников: ${n} — вышел последний, выхожу через ${config.ALONE_SECONDS} с`);
+        aloneTimer = setTimeout(async () => {
+          aloneTimer = null;
+          await shutdown('alone');
+          finishOnce();
+        }, config.ALONE_SECONDS * 1000);
+      }
+    } else {
+      if (aloneTimer) {
+        log(`участников: ${n} — отменяю таймер одиночества`);
+        clearTimeout(aloneTimer);
+        aloneTimer = null;
+      } else {
+        log(`участников: ${n}`);
+      }
+    }
+  }, log).catch((err) => log(`startParticipantWatch: ${err.message}`));
+
+  // Лимит времени встречи: LISTEN_SECONDS > 0 — ждём и выходим по истечении; 0 — без лимита.
+  if (config.LISTEN_SECONDS > 0) {
+    setTimeout(async () => {
+      await shutdown('timeout');
+      finishOnce();
+    }, config.LISTEN_SECONDS * 1000);
+  }
+});
+
+await done;
 log('готово: events.jsonl, transcript.md, protocol.md');
 // Таймеры обработчиков (speaker) держат цикл событий — выходим явно.
 process.exit(0);
