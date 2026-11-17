@@ -15,6 +15,9 @@ export const EVENTS = {
   'highlight.added': { description: 'хайлайт: заметное решение, договорённость или вывод', fields: { text: 'формулировка хайлайта' } },
   'command.recognized': { description: 'команда распознана активатором', fields: { action: 'show_tasks | add_task | chronology', text: 'текст команды', phraseT: 't события phrase.recognized' } },
   'command.rejected': { description: 'команда не понята', fields: { text: 'текст команды', reason: 'причина отказа', phraseT: 't события phrase.recognized (необязательно)' } },
+  'show.started': { description: 'Показ включён или его содержимое заменено', fields: { action: 'show_tasks | chronology', phraseT: 't события phrase.recognized', latencyMs: 'задержка от команды до показа, мс (необязательно)' } },
+  'show.stopped': { description: 'Показ выключен', fields: { reason: 'причина: command | …' } },
+  'show.deferred': { description: 'экран занят другим участником, ответ ждёт', fields: { action: 'show_tasks | chronology', phraseT: 't события phrase.recognized' } },
   'model.error': { description: 'сбой вызова модели (AD-9)', fields: { role: 'llm | asr', message: 'текст ошибки' } },
 };
 

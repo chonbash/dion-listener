@@ -4,7 +4,7 @@
 import { mkdirSync } from 'node:fs';
 import { config, resolveMeetingDir } from './src/lib/config.mjs';
 import { createJournal } from './src/lib/journal.mjs';
-import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, startParticipantWatch, getMeetingTitle, JoinFailed } from './src/browser.mjs';
+import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, startParticipantWatch, getMeetingTitle, installShow, JoinFailed } from './src/browser.mjs';
 import { createSegmenter } from './src/segmenter.mjs';
 import { createTranscriber } from './src/transcriber.mjs';
 import { createSpeaker } from './src/speaker.mjs';
@@ -12,7 +12,8 @@ import { createExtractor } from './src/extractor.mjs';
 import { createChronicler } from './src/chronicler.mjs';
 import { createActivator } from './src/activator.mjs';
 import { createCommands } from './src/commands.mjs';
-import { createRender } from './src/render.mjs';
+import { createRender, buildShow } from './src/render.mjs';
+import { createPresenter } from './src/presenter.mjs';
 
 const log = (msg) => console.log(`[listener] ${msg}`);
 // Подробный лог сегментации — по флагу окружения (гудит только в отладке).
@@ -136,12 +137,20 @@ async function flushChronicler() {
 let handle = null;
 let seg = null; // создаётся после входа; отдаёт незаконченную фразу при выходе
 let flushSpeakers = null; // создаётся после входа; закрывает открытые интервалы green-frame
+let presenter = null; // создаётся после входа; выключает Показ при выходе
 let stopping = false; // выход начат: колбэки захвата больше ничего не пишут
 let shutdownPromise = null;
 function shutdown(reason) {
   if (!shutdownPromise) {
     stopping = true;
     shutdownPromise = (async () => {
+      // Показ гасим первым и не дольше 6 с: он работает через браузер, который закроем в конце.
+      if (presenter) {
+        await Promise.race([
+          presenter.stop(),
+          new Promise((resolve) => setTimeout(resolve, 6000)),
+        ]).catch((err) => log(`presenter.stop: ${err.message}`));
+      }
       seg?.flush();
       await drainTranscriber();
       flushSpeakers?.();
@@ -217,6 +226,20 @@ try {
       log(`ошибка сегментации: ${err.message}`);
     }
   });
+
+  // Показ по Команде (Эпик 4, истории 4.1/4.2): canvas вместо экрана, демонстрация
+  // содержимого по show_tasks / chronology. Не удалось установить — встреча продолжается без Показа.
+  try {
+    const show = await installShow(handle, (msg) => console.log(`[show] ${msg}`));
+    presenter = createPresenter({
+      journal,
+      log: (msg) => console.log(`[presenter] ${msg}`),
+      show,
+      buildShow,
+    });
+  } catch (err) {
+    log(`не удалось установить показ: ${err.message}`);
+  }
 
   // Индикатор говорящего DION (рамка green-frame): интервалы речи → speaker.active.
   // Опрос делает сама страница; Node только получает границы по exposeFunction.

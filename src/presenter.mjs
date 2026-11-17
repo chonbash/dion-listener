@@ -1,0 +1,189 @@
+// Показатель (src/presenter.mjs): подписан на command.recognized с show_tasks и
+// chronology (история 4.1, FR-12). Содержимое строит buildShow из свёртки журнала,
+// рисует и включает демонстрацию через show из installShow; держит Показ 30 с.
+// Новая Команда при чужой демонстрации меняет содержимое без перезапуска (FR-12);
+// при занятом экране ответ ждёт до 60 с (show.deferred), затем command.rejected (FR-13).
+// Знает только про src/lib (AD-3): show и buildShow передаёт listen.mjs.
+// Команды обрабатываются по одной; новая команда, пришедшая во время ожидания чужой
+// демонстрации, заменяет ожидающую. Ошибки не роняют обработчик — только лог.
+import { reduce } from './lib/state.mjs';
+
+const SHOW_SECONDS = 30; // сколько секунд держать Показ (FR-12)
+const DEFER_SECONDS = 60; // сколько секунд ждать освобождения экрана (FR-13)
+const DEFER_POLL_MS = 1000; // как часто проверять экран при ожидании
+
+export function createPresenter({ journal, log, show, buildShow }) {
+  let stopped = false; // выход: обработку и таймеры больше не заводим
+  let queue = Promise.resolve(); // очередь: команды обрабатываются по одной
+  let pending = null; // команда, ждущая освобождения чужого экрана
+  let showTimer = null; // таймер 30 с текущего Показа
+
+  journal.subscribe('command.recognized', (ev) => {
+    if (ev.action !== 'show_tasks' && ev.action !== 'chronology') return; // add_task — не сюда
+    if (stopped) return;
+    // Ожидание чужой демонстрации: новая команда заменяет ожидающую (старая не обрабатывается).
+    if (pending) {
+      log(`команда «${ev.action}» заменяет ожидающую «${pending.action}»`);
+      // Вытесненная команда отклоняется с её исходным текстом из command.recognized.
+      journal.append('command.rejected', {
+        text: pending.text,
+        reason: 'заменена следующей командой',
+        phraseT: pending.phraseT,
+      });
+      pending.replaced = true; // ожидание поймёт, что его вытеснили, и не будет отклонять команду второй раз
+      pending.finish('replaced'); // завершение как при опросе: очищает интервал, снимает pending, резолвит один раз
+    }
+    queue = queue.then(() => handleShow(ev)).catch((err) => {
+      // Очередь не должна вставать из-за неожиданной ошибки.
+      log(`ошибка обработки команды Показа: ${err.message}`);
+    });
+  });
+
+  // Задержка от конца фразы с командой до Показа (NFR-2): фраза ищется в состоянии по
+  // phraseT; нет фразы или конца — null.
+  function latencyFrom(phraseT) {
+    const state = reduce(journal.events());
+    const phrase = state.phrases.find((p) => p.t === phraseT);
+    return phrase && Number.isFinite(phrase.end) ? Date.now() - phrase.end : null;
+  }
+
+  function startShowTimer() {
+    if (showTimer !== null) clearTimeout(showTimer);
+    showTimer = setTimeout(() => {
+      showTimer = null;
+      stopShow('timeout');
+    }, SHOW_SECONDS * 1000);
+  }
+
+  // Выключить Показ и записать причину (timeout — по таймеру 30 с, exit — при выходе).
+  function stopShow(reason) {
+    if (showTimer !== null) {
+      clearTimeout(showTimer);
+      showTimer = null;
+    }
+    show.stop()
+      .then((ok) => log(ok ? `Показ выключен (${reason})` : `Показ не выключился (${reason})`))
+      .catch((err) => log(`show.stop: ${err.message}`));
+    journal.append('show.stopped', { reason });
+  }
+
+  // Одна команда Показа: нарисовать содержимое и включить демонстрацию (или
+  // перерисовать уже идущую).
+  async function handleShow(ev) {
+    const action = ev.action;
+    const phraseT = ev.phraseT ?? null;
+    const text = ev.text ?? '';
+
+    // (a) содержимое из текущего состояния (AD-11)
+    const content = buildShow(reduce(journal.events()), action);
+    await show.draw(content);
+
+    // (b) наш Показ уже идёт — только перерисовка, без перезапуска демонстрации (FR-12)
+    if (await show.isSharing()) {
+      journal.append('show.started', { action, phraseT, latencyMs: latencyFrom(phraseT) });
+      startShowTimer(); // перезапускаем таймер 30 с
+      log(`Показ обновлён: ${action}`);
+      return;
+    }
+
+    // (c) экран занят другим участником — ответ ждёт до 60 с (FR-13).
+    // Проверяем занятость и записываем show.deferred в один момент: если экран
+    // освободится между проверками, ждущая команда всё равно успеет его занять.
+    let busy = await show.isOtherSharing();
+    if (busy) {
+      journal.append('show.deferred', { action, phraseT });
+      log(`Показ отложен: ${action} — экран занят другим участником, жду до ${DEFER_SECONDS} с`);
+      const freed = await new Promise((resolve) => {
+        // entry.action — действие ожидающей команды: по нему замена узнаёт, что ожидание живо;
+        // entry.text и entry.phraseT — исходные текст и фраза для отклонения при вытеснении;
+        // entry.replaced — выставлен заменой: отклонение уже записано, второе не нужно.
+        const entry = { resolve, action, text, phraseT, done: false, replaced: false };
+        // entry.finish — то же завершение, что и внутри опроса: очищает интервал и снимает pending.
+        const deadline = Date.now() + DEFER_SECONDS * 1000;
+        let timer = null;
+        // Завершение ожидания: снять с pending только своё ожидание (чужое не трогать).
+        const finish = (value) => {
+          if (entry.done) return; // не резолвить дважды (замена + опрос в один момент)
+          entry.done = true;
+          clearInterval(timer);
+          if (pending === entry) pending = null;
+          resolve(value);
+        };
+        entry.finish = finish; // подписчику при вытеснении: finish очищает интервал, а не только резолвит
+        pending = entry;
+        timer = setInterval(() => {
+          if (stopped || pending !== entry) {
+            finish(false); // команда заменена или выход — обработка завершится без действий
+            return;
+          }
+          if (Date.now() >= deadline) {
+            finish(false);
+            return;
+          }
+          show.isOtherSharing()
+            .then((still) => {
+              if (pending !== entry || entry.done) return; // команда заменена во время проверки
+              if (!still || stopped) {
+                finish(true);
+                return;
+              }
+              busy = still;
+            })
+            .catch(() => {}); // ошибка проверки — дождёмся следующего опроса
+        }, DEFER_POLL_MS);
+      });
+      if (freed === 'replaced') return; // команда вытеснена новой — отказ «заменена следующей командой» уже записан
+      if (!freed) {
+        // Экран занят и 60 с не освобождался — отклоняем (FR-13). Если ожидание снял
+        // stop() (выход) — отклонять нечего; вытеснение ожидающей команды отклоняет
+        // старую команду здесь, а новая обрабатывается отдельно.
+        if (!stopped) {
+          journal.append('command.rejected', {
+            text,
+            reason: 'экран занят другим участником',
+            phraseT,
+          });
+          log(`команда отклонена: экран занят другим участником (${action})`);
+        }
+        return;
+      }
+    }
+
+    // (d) включить демонстрацию; перед включением перерисовать — данные могли
+    // обновиться за время ожидания
+    const fresh = buildShow(reduce(journal.events()), action);
+    await show.draw(fresh);
+    if (await show.start()) {
+      journal.append('show.started', { action, phraseT, latencyMs: latencyFrom(phraseT) });
+      startShowTimer();
+      log(`Показ включён: ${action}`);
+    } else {
+      journal.append('command.rejected', {
+        text: '',
+        reason: 'не удалось включить демонстрацию',
+        phraseT,
+      });
+      log(`команда отклонена: не удалось включить демонстрацию (${action})`);
+    }
+  }
+
+  return {
+    // Выход: отменить таймеры и ожидание; идущий Показ выключить с причиной exit.
+    async stop() {
+      stopped = true;
+      if (pending) {
+        pending.resolve(); // ждущая обработка завершится, не доходя до действий
+        pending = null;
+      }
+      if (showTimer !== null) {
+        clearTimeout(showTimer);
+        showTimer = null;
+      }
+      try {
+        if (await show.isSharing()) stopShow('exit');
+      } catch (err) {
+        log(`ошибка при остановке Показа: ${err.message}`);
+      }
+    },
+  };
+}
