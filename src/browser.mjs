@@ -164,6 +164,57 @@ export async function startSpeakerWatch(handle, guestName, onInterval, log = () 
   };
 }
 
+// Наблюдение за числом участников DION (история 1.6, FR-3).
+// Число участников — бейдж рядом с кнопкой aria-label="Список участников": в DOM это
+// элемент-обёртка этой кнопки (родитель или ближайший предок), чей innerText — число,
+// например «2». Число включает самого бота. Опрос делает сама страница setInterval
+// 2000 мс — Node не вызывает page.evaluate в цикле (частый evaluate роняет Chromium).
+// onCount(n) — каждое изменение числа; 0 — страница закрылась или DION выкинул бота
+// (на странице больше нет <audio> с аудиодорожками).
+export async function startParticipantWatch(handle, onCount, log = () => {}) {
+  await handle.page.exposeFunction('__dionCount', (n) => onCount(n));
+
+  const started = await handle.page.evaluate(() => {
+    if (window.__dionCountWatch) return false; // уже запущен
+    window.__dionCountWatch = true;
+    let prev = null;
+    // Число участников: от кнопки подняться до 3 предков и взять первое целое из innerText.
+    const countOf = () => {
+      const btn = document.querySelector('button[aria-label="Список участников"]');
+      if (!btn) return null;
+      let node = btn.parentElement;
+      for (let depth = 0; node && depth < 3; depth++) {
+        const m = /\d+/.exec(node.innerText || '');
+        if (m) return parseInt(m[0], 10);
+        node = node.parentElement;
+      }
+      return null;
+    };
+    setInterval(() => {
+      let n = null;
+      try {
+        // Страница жива, но DION выкинул бота: входящего аудио больше нет — считаем 0.
+        const inMeeting = [...document.querySelectorAll('audio')]
+          .some((a) => a.srcObject && a.srcObject.getAudioTracks().length);
+        n = inMeeting ? countOf() : 0;
+      } catch {
+        return; // DOM перестроился — дождёмся следующего опроса
+      }
+      if (n === null || n === prev) return; // число не найдено или не изменилось
+      prev = n;
+      window.__dionCount(n);
+    }, 2000);
+    return true;
+  }).catch((err) => {
+    log(`startParticipantWatch: не удалось запустить опрос: ${err.message}`);
+    return false;
+  });
+  if (!started) {
+    // Watch уже запущен или страница закрыта — числа не прийдут, выход не ломаем.
+    log('startParticipantWatch: опрос не запущен');
+  }
+}
+
 // Выход из встречи: закрыть браузер.
 export async function leaveMeeting(handle) {
   await handle.browser.close().catch(() => {});

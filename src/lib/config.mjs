@@ -26,7 +26,10 @@ export const config = {
   ASR_URL: process.env.ASR_URL || 'http://host.docker.internal:11234',
   LLM_MODEL: process.env.LLM_MODEL || 'ddalcu/Qwen3.8-Flash-Next-MLX-Serve-mixed-4-8bit',
   ASR_MODEL: process.env.ASR_MODEL || 'mlx-community/Qwen3-ASR-1.7B-8bit',
-  LISTEN_SECONDS: Number(process.env.LISTEN_SECONDS || 90),
+  // 0 — без лимита времени (слушать, пока не уйдут участники или не придёт сигнал).
+  LISTEN_SECONDS: Number(process.env.LISTEN_SECONDS || 0),
+  // Сколько секунд ждать после ухода последнего участника (остался только бот).
+  ALONE_SECONDS: Number(process.env.ALONE_SECONDS || 60),
   OUT_ROOT,
   room,
   // Текст ошибки парсинга ROOM_URL (null, если ссылка корректна).
