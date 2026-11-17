@@ -8,7 +8,7 @@ Docker-контейнер на Playwright: входит в комнату [dion.
 
 ```sh
 docker build -t dion-listener .
-docker run --rm --shm-size=1g -e ROOM_URL=https://dion.vc/event/<комната> -v "$PWD/out:/out" dion-listener
+docker run --rm --shm-size=1g --stop-timeout 30 -e ROOM_URL=https://dion.vc/event/<комната> -v "$PWD/out:/out" dion-listener
 ```
 
 Переменные окружения:
@@ -19,6 +19,7 @@ docker run --rm --shm-size=1g -e ROOM_URL=https://dion.vc/event/<комната>
 | `GUEST_NAME`     | `Запись встречи (ИИ)`                                   | имя гостя                                |
 | `LISTEN_SECONDS` | `0`                                                     | сколько секунд слушать; 0 — без лимита   |
 | `ALONE_SECONDS`  | `60`                                                    | сколько секунд ждать после ухода последнего участника |
+| `EMPTY_SECONDS`  | `900`                                                   | сколько секунд ждать, если с входа в комнате никого, кроме бота, не было |
 | `LLM_URL`        | `http://host.docker.internal:11234`                     | адрес LLM на хосте                       |
 | `LLM_MODEL`      | `ddalcu/Qwen3.8-Flash-Next-MLX-Serve-mixed-4-8bit`      | модель LLM (с версией)                   |
 | `ASR_URL`        | `http://host.docker.internal:11234`                     | адрес распознавания речи на хосте        |
@@ -38,7 +39,7 @@ docker run --rm --shm-size=1g -e ROOM_URL=https://dion.vc/event/<комната>
 
 Аудио не пишется. Код выхода `2` — войти не удалось (нет входящего аудио), смотрите скриншоты.
 
-Ассистент выходит сам через `ALONE_SECONDS` после ухода последнего участника или по `docker stop`; протокол финализируется в обоих случаях.
+Ассистент выходит сам через `ALONE_SECONDS` после ухода последнего участника, через `EMPTY_SECONDS`, если с входа в комнате никого не было, или по `docker stop`; протокол финализируется во всех случаях. При `docker stop` протокол финализируется до 10 с, поэтому контейнер запускают с `--stop-timeout 30`.
 
 ## Говорун
 
@@ -46,7 +47,7 @@ docker run --rm --shm-size=1g -e ROOM_URL=https://dion.vc/event/<комната>
 
 ```sh
 docker build -t dion-listener .
-docker run --rm --shm-size=1g --entrypoint node \
+docker run --rm --shm-size=1g --stop-timeout 30 --entrypoint node \
   -e ROOM_URL=https://dion.vc/event/<комната> \
   -v "$PWD/out:/out" \
   dion-listener /app/tools/talker.mjs
@@ -58,10 +59,10 @@ docker run --rm --shm-size=1g --entrypoint node \
 
 ```sh
 # терминал 1: слушатель (вход через TALKER_LEAD_SECONDS секунд тишины в начале WAV)
-docker run --rm --shm-size=1g -e LISTEN_SECONDS=120 -v "$PWD/out:/out" dion-listener
+docker run --rm --shm-size=1g --stop-timeout 30 -e LISTEN_SECONDS=120 -v "$PWD/out:/out" dion-listener
 
 # терминал 2: говорун
-docker run --rm --shm-size=1g --entrypoint node -v "$PWD/out:/out" dion-listener /app/tools/talker.mjs
+docker run --rm --shm-size=1g --stop-timeout 30 --entrypoint node -v "$PWD/out:/out" dion-listener /app/tools/talker.mjs
 ```
 
 Переменные окружения:

@@ -61,32 +61,35 @@ function finish(reason) {
   }
 }
 
-// Распознать оставшиеся фразы, но не дольше 15 с (выход не должен висеть).
+// Распознать оставшиеся фразы, но не дольше 6 с (выход не должен висеть).
 async function drainTranscriber() {
   await Promise.race([
     transcriber.drain(),
-    new Promise((resolve) => setTimeout(resolve, 15000)),
+    new Promise((resolve) => setTimeout(resolve, 6000)),
   ]);
 }
 
 // Долго ждать говорящего при выходе нельзя: фразы решаются по индикатору сразу,
-// вывод по смыслу — не дольше 10 с.
+// вывод по смыслу — не дольше 3 с.
 async function drainSpeaker() {
   await Promise.race([
     speaker.drain(),
-    new Promise((resolve) => setTimeout(resolve, 10000)),
+    new Promise((resolve) => setTimeout(resolve, 3000)),
   ]);
 }
 
-// Единственный порядок выхода: сначала отдать незаконченную фразу и распознать очереди,
-// затем закрыть открытые интервалы говорящего и решить последние фразы,
-// потом писать meeting.left и перестроить файлы. Повторный вызов ждёт тот же промис.
+// Единственный порядок выхода: сначала закрыться самим (stopping), затем отдать
+// незаконченную фразу и распознать очереди, закрыть открытые интервалы говорящего
+// и решить последние фразы, потом писать meeting.left и перестроить файлы.
+// Повторный вызов ждёт тот же промис.
 let handle = null;
 let seg = null; // создаётся после входа; отдаёт незаконченную фразу при выходе
 let flushSpeakers = null; // создаётся после входа; закрывает открытые интервалы green-frame
+let stopping = false; // выход начат: колбэки захвата больше ничего не пишут
 let shutdownPromise = null;
 function shutdown(reason) {
   if (!shutdownPromise) {
+    stopping = true;
     shutdownPromise = (async () => {
       seg?.flush();
       await drainTranscriber();
@@ -100,12 +103,23 @@ function shutdown(reason) {
   return shutdownPromise;
 }
 
+// Ошибки выхода не должны вешать процесс: дождаться shutdown, при ошибке — лог,
+// затем всегда выйти с кодом code.
+async function exitAfterShutdown(reason, code) {
+  try {
+    await shutdown(reason);
+  } catch (err) {
+    log(`ошибка при выходе (${reason}): ${err.message}`);
+  } finally {
+    process.exit(code);
+  }
+}
+
 // Останов по сигналу: фиксируем причину выхода и выходим с кодом 0.
 for (const signal of ['SIGTERM', 'SIGINT']) {
-  process.on(signal, async () => {
+  process.on(signal, () => {
     log(`получен ${signal}`);
-    await shutdown('signal');
-    process.exit(0);
+    exitAfterShutdown('signal', 0);
   });
 }
 
@@ -130,50 +144,50 @@ seg = createSegmenter({
   log: segLog,
   onPhrase: (p) => transcriber.push(p),
 });
-await startAudioCapture(handle, (samples, tEnd) => {
-  try {
-    seg.push(samples, tEnd);
-  } catch (err) {
-    log(`ошибка сегментации: ${err.message}`);
-  }
-});
 
-// Индикатор говорящего DION (рамка green-frame): интервалы речи → speaker.active.
-// Опрос делает сама страница; Node только получает границы по exposeFunction.
-({ flushSpeakers } = await startSpeakerWatch(handle, config.GUEST_NAME, (interval) => {
-  try {
-    journal.append('speaker.active', interval);
-  } catch (err) {
-    log(`ошибка speaker.active: ${err.message}`);
-  }
-}, log));
-log(`СЛУШАЮ, секунд: ${config.LISTEN_SECONDS ? config.LISTEN_SECONDS : 'без лимита'}`);
+// Запуск захвата после входа: не удалось — встреча не состоялась, выходим с кодом 1.
+try {
+  await startAudioCapture(handle, (samples, tEnd) => {
+    if (stopping) return;
+    try {
+      seg.push(samples, tEnd);
+    } catch (err) {
+      log(`ошибка сегментации: ${err.message}`);
+    }
+  });
 
-// Автовыход (история 1.6, FR-3): опрос числа участников делает страница; когда остался
-// только бот (n <= 1), через ALONE_SECONDS выходим сами. Промис ожидания резолвят
-// только таймер одиночества и лимит LISTEN_SECONDS; сигнал завершает процесс своим
-// обработчиком (shutdown('signal') и process.exit).
-let aloneTimer = null;
-const done = new Promise((resolve) => {
-  let resolved = false;
-  const finishOnce = () => {
-    if (resolved) return;
-    resolved = true;
-    resolve();
-  };
+  // Индикатор говорящего DION (рамка green-frame): интервалы речи → speaker.active.
+  // Опрос делает сама страница; Node только получает границы по exposeFunction.
+  ({ flushSpeakers } = await startSpeakerWatch(handle, config.GUEST_NAME, (interval) => {
+    if (stopping) return;
+    try {
+      journal.append('speaker.active', interval);
+    } catch (err) {
+      log(`ошибка speaker.active: ${err.message}`);
+    }
+  }, log));
+
+  // Автовыход (история 1.6, FR-3): опрос числа участников делает страница. Если в комнате
+  // кто-то был и остался только бот (n <= 1) — через ALONE_SECONDS выходим сами. Если же
+  // с момента входа никого, кроме бота, так и не было — отдельный таймер EMPTY_SECONDS,
+  // по нему выходим с причиной 'empty'. Как только кто-то появился (n > 1), таймер EMPTY
+  // отменяется навсегда. Выход делают таймеры и обработчики сигналов своим process.exit.
+  let aloneTimer = null;
+  let emptyTimer = null; // таймер пустой комнаты; null после отмены — больше не заводится
+  let sawOthers = false; // хотя бы раз в комнате был кто-то, кроме бота
 
   // Число участников включает самого бота: n <= 1 — в комнате только бот.
   startParticipantWatch(handle, (n) => {
-    if (n <= 1) {
-      if (!aloneTimer) {
-        log(`участников: ${n} — вышел последний, выхожу через ${config.ALONE_SECONDS} с`);
-        aloneTimer = setTimeout(async () => {
-          aloneTimer = null;
-          await shutdown('alone');
-          finishOnce();
-        }, config.ALONE_SECONDS * 1000);
+    if (stopping) return;
+    if (n > 1) {
+      if (!sawOthers) {
+        sawOthers = true;
+        if (emptyTimer) {
+          log(`участников: ${n} — отменяю таймер пустой комнаты навсегда`);
+          clearTimeout(emptyTimer);
+          emptyTimer = null;
+        }
       }
-    } else {
       if (aloneTimer) {
         log(`участников: ${n} — отменяю таймер одиночества`);
         clearTimeout(aloneTimer);
@@ -181,19 +195,40 @@ const done = new Promise((resolve) => {
       } else {
         log(`участников: ${n}`);
       }
+    } else {
+      if (sawOthers) {
+        if (!aloneTimer) {
+          log(`участников: ${n} — вышел последний, выхожу через ${config.ALONE_SECONDS} с`);
+          aloneTimer = setTimeout(() => exitAfterShutdown('alone', 0), config.ALONE_SECONDS * 1000);
+        }
+      } else if (emptyTimer) {
+        log(`участников: ${n}`);
+      } else {
+        log(`участников: ${n} — с входа никого не было, выхожу через ${config.EMPTY_SECONDS} с`);
+        emptyTimer = setTimeout(() => exitAfterShutdown('empty', 0), config.EMPTY_SECONDS * 1000);
+      }
     }
   }, log).catch((err) => log(`startParticipantWatch: ${err.message}`));
 
   // Лимит времени встречи: LISTEN_SECONDS > 0 — ждём и выходим по истечении; 0 — без лимита.
   if (config.LISTEN_SECONDS > 0) {
-    setTimeout(async () => {
-      await shutdown('timeout');
-      finishOnce();
-    }, config.LISTEN_SECONDS * 1000);
+    setTimeout(() => exitAfterShutdown('timeout', 0), config.LISTEN_SECONDS * 1000);
   }
+} catch (err) {
+  log(`НЕ УДАЛОСЬ ЗАПУСТИТЬ ЗАХВАТ: ${err.message}`);
+  await shutdown('capture-failed').catch((e) => log(`ошибка при выходе: ${e.message}`));
+  process.exit(1);
+}
+log(`СЛУШАЮ, секунд: ${config.LISTEN_SECONDS ? config.LISTEN_SECONDS : 'без лимита'}`);
+
+// Смерть браузера (закрытие страницы, падение, обрыв): выходим и обязательно завершаем процесс.
+handle.onGone(() => {
+  // Штатный выход: shutdown сам закрывает браузер (leaveMeeting), и закрытая страница
+  // вызывает onGone — это не смерть браузера, выход уже идёт со своим кодом.
+  if (stopping) return;
+  shutdown('browser-gone').finally(() => process.exit(1));
 });
 
-await done;
-log('готово: events.jsonl, transcript.md, protocol.md');
-// Таймеры обработчиков (speaker) держат цикл событий — выходим явно.
-process.exit(0);
+// Выход делают обработчики (сигналы, таймеры, onGone) через exitAfterShutdown/onGone:
+// процесс живёт, пока держат таймеры и браузер.
+await new Promise(() => {});
