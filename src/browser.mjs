@@ -20,8 +20,10 @@ function silenceWav(path) {
 
 // Вход гостем: возвращает {browser, context, page, shot} или кидает JoinFailed.
 // log — функция (msg) => void для логов модуля.
-export async function joinMeeting(config, log) {
-  silenceWav('/tmp/silence.wav');
+// opts.fakeAudioPath — WAV для «виртуального микрофона» вместо тишины (говорун, история 1.3).
+export async function joinMeeting(config, log, opts = {}) {
+  const fakeAudioPath = opts.fakeAudioPath || '/tmp/silence.wav';
+  if (!opts.fakeAudioPath) silenceWav('/tmp/silence.wav');
 
   // Скриншоты шагов — в каталог встречи, шаблон NN-имя.png.
   let step = 0;
@@ -36,7 +38,7 @@ export async function joinMeeting(config, log) {
     args: [
       '--use-fake-ui-for-media-stream',
       '--use-fake-device-for-media-stream',
-      '--use-file-for-fake-audio-capture=/tmp/silence.wav',
+      `--use-file-for-fake-audio-capture=${fakeAudioPath}`,
       '--autoplay-policy=no-user-gesture-required',
     ],
   });
@@ -97,6 +99,25 @@ export async function joinMeeting(config, log) {
 // Выход из встречи: закрыть браузер.
 export async function leaveMeeting(handle) {
   await handle.browser.close().catch(() => {});
+}
+
+// Включить микрофон в панели DION. У кнопок панели нет aria-label, зато есть
+// стабильные id: выключенный микрофон — #btn-microphone-off (включённый — #btn-microphone-on).
+// Клик по #btn-microphone-off, ждём до 5 с, пока он не исчезнет.
+// Возвращает true, если микрофон включён (кнопка выключена исчезла), иначе false.
+export async function unmuteMicrophone(handle, log) {
+  const offBtn = handle.page.locator('#btn-microphone-off');
+  if (!(await offBtn.isVisible().catch(() => false))) {
+    log('микрофон уже включён');
+    return true;
+  }
+  log('микрофон выключен — нажимаю #btn-microphone-off');
+  await offBtn.click().catch((e) => log(`клик по микрофону не удался: ${e.message}`));
+  await offBtn.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+  await handle.shot(handle.page, 'mic');
+  const ok = !(await offBtn.isVisible().catch(() => false));
+  log(ok ? 'микрофон включён' : 'кнопка #btn-microphone-off не исчезла');
+  return ok;
 }
 
 // Код AudioWorklet-процессора: копит моно Float32 и каждые 1600 отсчётов (~100 мс при 16 кГц)

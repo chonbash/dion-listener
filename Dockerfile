@@ -9,5 +9,6 @@ WORKDIR /app
 RUN npm init -y >/dev/null && npm install playwright@${PLAYWRIGHT_VERSION} >/dev/null
 COPY listen.mjs /app/listen.mjs
 COPY src /app/src
+COPY tools /app/tools
 
 ENTRYPOINT ["node", "/app/listen.mjs"]

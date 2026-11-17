@@ -8,7 +8,7 @@ Docker-контейнер на Playwright: входит в комнату [dion.
 
 ```sh
 docker build -t dion-listener .
-docker run --rm -e ROOM_URL=https://dion.vc/event/<комната> -v "$PWD/out:/out" dion-listener
+docker run --rm --shm-size=1g -e ROOM_URL=https://dion.vc/event/<комната> -v "$PWD/out:/out" dion-listener
 ```
 
 Переменные окружения:
@@ -34,6 +34,46 @@ docker run --rm -e ROOM_URL=https://dion.vc/event/<комната> -v "$PWD/out:
 Если после перезапуска в той же комнате предыдущая встреча не была завершена (в её `events.jsonl` есть `meeting.joined`, но нет `meeting.left`), она продолжается в своём каталоге, а не в новом.
 
 Аудио не пишется. Код выхода `2` — войти не удалось (нет входящего аудио), смотрите скриншоты.
+
+## Говорун
+
+Второй гость в комнате, который говорит заранее синтезированные реплики (TTS на хосте) — чтобы проверять слушателя без живых людей. Звук синтетический, не звук встречи.
+
+```sh
+docker build -t dion-listener .
+docker run --rm --shm-size=1g --entrypoint node \
+  -e ROOM_URL=https://dion.vc/event/<комната> \
+  -v "$PWD/out:/out" \
+  dion-listener /app/tools/talker.mjs
+```
+
+`--shm-size=1g` обязателен: на стандартных 64 МБ `/dev/shm` Chromium падает с «Target crashed».
+
+Запуск одновременно со слушателем — слушатель в одном терминале, говорун в другом:
+
+```sh
+# терминал 1: слушатель (вход через TALKER_LEAD_SECONDS секунд тишины в начале WAV)
+docker run --rm --shm-size=1g -e LISTEN_SECONDS=120 -v "$PWD/out:/out" dion-listener
+
+# терминал 2: говорун
+docker run --rm --shm-size=1g --entrypoint node -v "$PWD/out:/out" dion-listener /app/tools/talker.mjs
+```
+
+Переменные окружения:
+
+| Переменная             | По умолчанию                                            | Что задаёт                                  |
+|------------------------|---------------------------------------------------------|----------------------------------------------|
+| `ROOM_URL`             | `https://dion.vc/event/dvzhdanov-1`                     | комната                                      |
+| `TALKER_NAME`          | `Говорун`                                               | имя гостя-говорунa                           |
+| `TALKER_SCRIPT`        | `/app/tools/scripts/basic.txt`                          | путь к сценарию реплик                       |
+| `TTS_URL`              | `http://host.docker.internal:11234`                     | адрес TTS на хосте                           |
+| `TTS_MODEL`            | `mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16`           | модель TTS (с версией)                       |
+| `TALKER_LEAD_SECONDS`  | `30`                                                    | тишина в начале WAV, пока слушатель входит   |
+| `OUT_ROOT`             | `/out`                                                  | корень каталогов встреч                      |
+
+Формат сценария: текстовый файл, строка — реплика; пустые строки и строки с `#` пропускаются; строка вида `pause 5` — пауза 5 с. Между репликами пауза 2 с.
+
+Результаты: `/tmp/talker.wav` (одна дорожка: тишина в начале + реплики + 5 с тишины), каталог встречи `out/talker-<YYYYMMDD-HHMM>/` (скриншоты) и файл ожиданий `out/talker-<YYYYMMDD-HHMM>.json` — `{name, lines:[{text, offsetMs}]}` со смещениями реплик от начала WAV по ним проверяют протокол слушателя.
 
 ## Лицензия
 
