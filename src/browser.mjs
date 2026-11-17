@@ -20,8 +20,10 @@ function silenceWav(path) {
 
 // Вход гостем: возвращает {browser, context, page, shot} или кидает JoinFailed.
 // log — функция (msg) => void для логов модуля.
-export async function joinMeeting(config, log) {
-  silenceWav('/tmp/silence.wav');
+// opts.fakeAudioPath — WAV для «виртуального микрофона» вместо тишины (говорун, история 1.3).
+export async function joinMeeting(config, log, opts = {}) {
+  const fakeAudioPath = opts.fakeAudioPath || '/tmp/silence.wav';
+  if (!opts.fakeAudioPath) silenceWav('/tmp/silence.wav');
 
   // Скриншоты шагов — в каталог встречи, шаблон NN-имя.png.
   let step = 0;
@@ -36,7 +38,7 @@ export async function joinMeeting(config, log) {
     args: [
       '--use-fake-ui-for-media-stream',
       '--use-fake-device-for-media-stream',
-      '--use-file-for-fake-audio-capture=/tmp/silence.wav',
+      `--use-file-for-fake-audio-capture=${fakeAudioPath}`,
       '--autoplay-policy=no-user-gesture-required',
     ],
   });
@@ -97,4 +99,105 @@ export async function joinMeeting(config, log) {
 // Выход из встречи: закрыть браузер.
 export async function leaveMeeting(handle) {
   await handle.browser.close().catch(() => {});
+}
+
+// Включить микрофон в панели DION. У кнопок панели нет aria-label, зато есть
+// стабильные id: выключенный микрофон — #btn-microphone-off (включённый — #btn-microphone-on).
+// Клик по #btn-microphone-off, ждём до 5 с, пока он не исчезнет.
+// Возвращает true, если микрофон включён (кнопка выключена исчезла), иначе false.
+export async function unmuteMicrophone(handle, log) {
+  const offBtn = handle.page.locator('#btn-microphone-off');
+  if (!(await offBtn.isVisible().catch(() => false))) {
+    log('микрофон уже включён');
+    return true;
+  }
+  log('микрофон выключен — нажимаю #btn-microphone-off');
+  await offBtn.click().catch((e) => log(`клик по микрофону не удался: ${e.message}`));
+  await offBtn.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+  await handle.shot(handle.page, 'mic');
+  const ok = !(await offBtn.isVisible().catch(() => false));
+  log(ok ? 'микрофон включён' : 'кнопка #btn-microphone-off не исчезла');
+  return ok;
+}
+
+// Код AudioWorklet-процессора: копит моно Float32 и каждые 1600 отсчётов (~100 мс при 16 кГц)
+// отправляет чанк в основной поток. Звук никуда не воспроизводится — выходной сигнал нулевой.
+const WORKLET_CODE = `
+class PcmChunker extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.chunks = [];
+    this.total = 0;
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (ch) {
+      this.chunks.push(ch.slice());
+      this.total += ch.length;
+      while (this.total >= 1600) {
+        const out = new Float32Array(1600);
+        let done = 0;
+        while (done < 1600) {
+          const head = this.chunks[0];
+          const take = Math.min(head.length, 1600 - done);
+          out.set(head.subarray(0, take), done);
+          done += take;
+          if (take === head.length) this.chunks.shift();
+          else this.chunks[0] = head.subarray(take);
+        }
+        this.total -= 1600;
+        this.port.postMessage(out);
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('pcm-chunker', PcmChunker);
+`;
+
+// Захват звука встречи: первый <audio> с аудиодорожками в srcObject → чанки Int16 16 кГц в Node.
+// Звук не пишется ни в файл, ни в журнал (AD-7): чанки только в памяти, через callback.
+// onPcm(samples: Int16Array, tEnd: number) — tEnd = Date.now() в момент получения чанка.
+export async function startAudioCapture(handle, onPcm) {
+  // Приём чанков из страницы: base64 от Int16 → Int16Array, время конца чанка фиксируем здесь.
+  // Копируем в свой Int16Array: буфер маленького base64 лежит в общем пуле Node, .buffer — чужая память.
+  await handle.page.exposeFunction('__dionPcm', (b64) => {
+    const buf = Buffer.from(b64, 'base64');
+    const samples = new Int16Array(buf.length / 2);
+    for (let i = 0; i < samples.length; i++) samples[i] = buf.readInt16LE(i * 2);
+    onPcm(samples, Date.now());
+  });
+
+  const started = await handle.page.evaluate(async (workletCode) => {
+    const audio = [...document.querySelectorAll('audio')]
+      .find((a) => a.srcObject && a.srcObject.getAudioTracks().length);
+    if (!audio) return false;
+
+    const ctx = new AudioContext({ sampleRate: 16000 });
+    const url = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
+    await ctx.audioWorklet.addModule(url);
+    URL.revokeObjectURL(url);
+
+    const source = ctx.createMediaStreamSource(audio.srcObject);
+    const worklet = new AudioWorkletNode(ctx, 'pcm-chunker');
+    // Chrome не вызывает process() у узла, не связанного с выходом: подключаем через
+    // нулевое усиление — звук не слышен (AD-7).
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    worklet.connect(mute).connect(ctx.destination);
+    worklet.port.onmessage = (ev) => {
+      const f32 = ev.data;
+      const i16 = new Int16Array(f32.length);
+      for (let i = 0; i < f32.length; i++) {
+        const v = Math.max(-1, Math.min(1, f32[i]));
+        i16[i] = v < 0 ? v * 32768 : v * 32767;
+      }
+      window.__dionPcm(btoa(String.fromCharCode(...new Uint8Array(i16.buffer))));
+    };
+    source.connect(worklet);
+    await ctx.resume();
+    window.__dionCtx = ctx; // держим контекст, чтобы его не собрал GC
+    return true;
+  }, WORKLET_CODE);
+  if (!started) throw new Error('[browser] нет входящего <audio> для захвата');
 }
