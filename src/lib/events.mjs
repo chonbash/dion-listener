@@ -13,8 +13,8 @@ export const EVENTS = {
   'goal.set': { description: 'цель встречи', fields: { goal: 'формулировка цели', source: 'start | title | inferred' } },
   'topic.started': { description: 'тема обсуждения началась', fields: { title: 'название темы' } },
   'highlight.added': { description: 'хайлайт: заметное решение, договорённость или вывод', fields: { text: 'формулировка хайлайта' } },
-  'command.recognized': { description: 'команда распознана', fields: { action: 'распознанное действие', text: 'текст команды' } },
-  'command.rejected': { description: 'команда не понята', fields: { text: 'текст команды', reason: 'причина отказа' } },
+  'command.recognized': { description: 'команда распознана активатором', fields: { action: 'show_tasks | add_task | chronology', text: 'текст команды', phraseT: 't события phrase.recognized' } },
+  'command.rejected': { description: 'команда не понята', fields: { text: 'текст команды', reason: 'причина отказа', phraseT: 't события phrase.recognized (необязательно)' } },
   'model.error': { description: 'сбой вызова модели (AD-9)', fields: { role: 'llm | asr', message: 'текст ошибки' } },
 };
 
