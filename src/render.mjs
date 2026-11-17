@@ -61,6 +61,13 @@ const GOAL_SOURCES = {
   inferred: 'выведена из разговора',
 };
 
+// Действие Команды по-русски для Журнала команд (command.recognized.action).
+const COMMAND_ACTIONS = {
+  show_tasks: 'показать задачи',
+  add_task: 'добавить задачу',
+  chronology: 'хронология',
+};
+
 // epoch ms → «HH:MM» локального времени (для хронологии).
 function fmtClock(ms) {
   const d = new Date(ms);
@@ -129,11 +136,15 @@ function renderProtocol(state) {
     '',
   );
   if (state.commands.length) {
+    // Строка команды: «HH:MM — действие — «текст»»; отклонённая — «отклонена: причина».
     for (const ev of state.commands) {
+      const time = fmtClock(ev.phraseT ?? ev.t);
+      const text = cell(ev.text ?? '');
       if (ev.type === 'command.recognized') {
-        lines.push(`- [${fmtTime(ev.t)}] распознана: ${ev.text ?? ''} (${ev.action ?? ''})`);
+        const action = COMMAND_ACTIONS[ev.action] ?? ev.action ?? '';
+        lines.push(`- ${time} — ${action} — «${text}»`);
       } else {
-        lines.push(`- [${fmtTime(ev.t)}] отклонена: ${ev.text ?? ''} (${ev.reason ?? ''})`);
+        lines.push(`- ${time} — отклонена: ${ev.reason ?? ''} — «${text}»`);
       }
     }
   } else {

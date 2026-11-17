@@ -148,3 +148,37 @@ export async function extractTasks(config, { phrases, tasks }) {
 
   return { added, updated };
 }
+
+const MANUAL_TASK_PROMPT =
+  'Разбери продиктованную задачу на суть, ответственного и срок. ' +
+  'Ответственный — кто будет делать (имя как прозвучало), срок — как прозвучал („к понедельнику“). ' +
+  'Если не прозвучало — «не указан». ' +
+  'Суть — действие без имени и срока, с глаголом, например „обновить презентацию“.';
+
+// Жёсткая схема ручной задачи: три обязательные строки.
+const MANUAL_TASK_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['text', 'owner', 'due'],
+  properties: {
+    text: { type: 'string' },
+    owner: { type: 'string' },
+    due: { type: 'string' },
+  },
+};
+
+// Текст команды «добавь задачу …» → { text, owner, due }; пустые поля → «не указан».
+// Ошибки llm не глотает — превращает в model.error вызывающий (src/commands.mjs, AD-9).
+export async function parseManualTask(config, text) {
+  const result = await chatJson(config, [
+    { role: 'system', content: MANUAL_TASK_PROMPT },
+    { role: 'user', content: text },
+  ], MANUAL_TASK_SCHEMA);
+
+  const norm = (v) => (typeof v === 'string' && v.trim() ? v.trim() : 'не указан');
+  return {
+    text: norm(result?.text),
+    owner: norm(result?.owner),
+    due: norm(result?.due),
+  };
+}

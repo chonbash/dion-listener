@@ -10,6 +10,8 @@ import { createTranscriber } from './src/transcriber.mjs';
 import { createSpeaker } from './src/speaker.mjs';
 import { createExtractor } from './src/extractor.mjs';
 import { createChronicler } from './src/chronicler.mjs';
+import { createActivator } from './src/activator.mjs';
+import { createCommands } from './src/commands.mjs';
 import { createRender } from './src/render.mjs';
 
 const log = (msg) => console.log(`[listener] ${msg}`);
@@ -59,6 +61,17 @@ const chronicler = createChronicler({
   journal,
   log: (msg) => console.log(`[chronicler] ${msg}`),
 });
+// Активатор и разбор Команды (история 3.1, AD-6): command.recognized / command.rejected.
+createActivator({
+  journal,
+  log: (msg) => console.log(`[activator] ${msg}`),
+});
+// Исполнитель команды «добавь задачу» (история 3.2): task.added {origin:'manual'}.
+const commands = createCommands({
+  config,
+  journal,
+  log: (msg) => console.log(`[commands] ${msg}`),
+});
 
 // Единственный выход из встречи: meeting.left пишется один раз и только после meeting.joined,
 // уже после того, как распознаны последние фразы; финальные файлы перестраивает render
@@ -88,6 +101,14 @@ async function drainTranscriber() {
 async function drainSpeaker() {
   await Promise.race([
     speaker.drain(),
+    new Promise((resolve) => setTimeout(resolve, 3000)),
+  ]);
+}
+
+// Разбор ручных команд при выходе: не дольше 3 с (выход не должен висеть).
+async function drainCommands() {
+  await Promise.race([
+    commands.drain(),
     new Promise((resolve) => setTimeout(resolve, 3000)),
   ]);
 }
@@ -125,6 +146,7 @@ function shutdown(reason) {
       await drainTranscriber();
       flushSpeakers?.();
       await drainSpeaker();
+      await drainCommands();
       await flushExtractor();
       await flushChronicler();
       finish(reason);
