@@ -8,6 +8,7 @@ import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, startP
 import { createSegmenter } from './src/segmenter.mjs';
 import { createTranscriber } from './src/transcriber.mjs';
 import { createSpeaker } from './src/speaker.mjs';
+import { createExtractor } from './src/extractor.mjs';
 import { createRender } from './src/render.mjs';
 
 const log = (msg) => console.log(`[listener] ${msg}`);
@@ -45,6 +46,12 @@ const speaker = createSpeaker({
   journal,
   log: (msg) => console.log(`[speaker] ${msg}`),
 });
+// Фоновое извлечение задач из окна реплик (история 2.2, AD-5): task.extracted / task.updated.
+const extractor = createExtractor({
+  config,
+  journal,
+  log: (msg) => console.log(`[extractor] ${msg}`),
+});
 
 // Единственный выход из встречи: meeting.left пишется один раз и только после meeting.joined,
 // уже после того, как распознаны последние фразы; финальные файлы перестраивает render
@@ -78,6 +85,14 @@ async function drainSpeaker() {
   ]);
 }
 
+// Последнее извлечение задач при выходе: не дольше 4 с (выход не должен висеть).
+async function flushExtractor() {
+  await Promise.race([
+    extractor.flush(),
+    new Promise((resolve) => setTimeout(resolve, 4000)),
+  ]);
+}
+
 // Единственный порядок выхода: сначала закрыться самим (stopping), затем отдать
 // незаконченную фразу и распознать очереди, закрыть открытые интервалы говорящего
 // и решить последние фразы, потом писать meeting.left и перестроить файлы.
@@ -95,6 +110,7 @@ function shutdown(reason) {
       await drainTranscriber();
       flushSpeakers?.();
       await drainSpeaker();
+      await flushExtractor();
       finish(reason);
       render.renderNow();
       if (handle) await leaveMeeting(handle);
