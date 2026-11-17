@@ -96,6 +96,74 @@ export async function joinMeeting(config, log, opts = {}) {
   return { browser, context, page, shot };
 }
 
+// Наблюдение за индикатором говорящего DION (история 1.5).
+// Пока участник говорит, в его плитке есть элемент с data-testid="green-frame";
+// имя участника — последняя непустая строка innerText этого элемента. Рамка гаснет
+// через ~1,5–2 с после конца речи. Опрос делает сама страница setInterval 250 мс —
+// Node не вызывает page.evaluate в цикле (частый evaluate роняет Chromium).
+// guestName (имя самого бота) игнорируется.
+// onInterval({name, start, end}) — интервал, когда рамка погасла (end = Date.now() в Node).
+// Возвращает { flushSpeakers } — flushSpeakers() закрывает открытые интервалы при выходе.
+export async function startSpeakerWatch(handle, guestName, onInterval, log = () => {}) {
+  // Открытые интервалы в Node: имя → время появления рамки (epoch ms).
+  const active = new Map();
+
+  await handle.page.exposeFunction('__dionSpeaker', (name, kind) => {
+    if (kind === 'start') {
+      active.set(name, Date.now());
+    } else if (kind === 'stop') {
+      const start = active.get(name);
+      if (start === undefined) return; // stop без start — интервал неизвестен
+      active.delete(name);
+      onInterval({ name, start, end: Date.now() });
+    }
+  });
+
+  const started = await handle.page.evaluate(async ({ guest }) => {
+    if (window.__dionSpeakerWatch) return false; // уже запущен
+    window.__dionSpeakerWatch = true;
+    // Имя участника — последняя непустая строка innerText рамки (например «Г\n\nГоворун» → «Говорун»).
+    const nameOf = (el) => {
+      const lines = (el.innerText || '').split('\n').map((s) => s.trim()).filter(Boolean);
+      return lines.length ? lines[lines.length - 1] : '';
+    };
+    let prev = new Set();
+    setInterval(() => {
+      let names;
+      try {
+        names = new Set(
+          [...document.querySelectorAll('[data-testid="green-frame"]')]
+            .map(nameOf)
+            .filter((n) => n && n !== guest), // пустое имя или имя самого бота — не участник
+        );
+      } catch {
+        return; // DOM перестроился — дождёмся следующего опроса
+      }
+      for (const name of names) if (!prev.has(name)) window.__dionSpeaker(name, 'start');
+      for (const name of prev) if (!names.has(name)) window.__dionSpeaker(name, 'stop');
+      prev = names;
+    }, 250);
+    return true;
+  }, { guest: guestName }).catch((err) => {
+    log(`startSpeakerWatch: не удалось запустить опрос: ${err.message}`);
+    return false;
+  });
+  if (!started) {
+    // Watch уже запущен или страница закрыта — интервалы не прийдут, выход не ломаем.
+    log('startSpeakerWatch: опрос не запущен');
+    return { flushSpeakers() {} };
+  }
+
+  return {
+    // Закрыть все открытые интервалы текущим временем (для выхода).
+    flushSpeakers() {
+      const now = Date.now();
+      for (const [name, start] of active) onInterval({ name, start, end: now });
+      active.clear();
+    },
+  };
+}
+
 // Выход из встречи: закрыть браузер.
 export async function leaveMeeting(handle) {
   await handle.browser.close().catch(() => {});

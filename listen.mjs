@@ -4,9 +4,10 @@
 import { mkdirSync } from 'node:fs';
 import { config, resolveMeetingDir } from './src/lib/config.mjs';
 import { createJournal } from './src/lib/journal.mjs';
-import { joinMeeting, leaveMeeting, startAudioCapture, JoinFailed } from './src/browser.mjs';
+import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, JoinFailed } from './src/browser.mjs';
 import { createSegmenter } from './src/segmenter.mjs';
 import { createTranscriber } from './src/transcriber.mjs';
+import { createSpeaker } from './src/speaker.mjs';
 import { createRender } from './src/render.mjs';
 
 const log = (msg) => console.log(`[listener] ${msg}`);
@@ -38,6 +39,12 @@ const render = createRender({
   dir: meetingDir,
   log: (msg) => console.log(`[render] ${msg}`),
 });
+// Сопоставление фраз с говорящим: speaker.resolved по индикатору или выводу по смыслу (AD-8).
+const speaker = createSpeaker({
+  config,
+  journal,
+  log: (msg) => console.log(`[speaker] ${msg}`),
+});
 
 // Единственный выход из встречи: meeting.left пишется один раз и только после meeting.joined,
 // уже после того, как распознаны последние фразы; финальные файлы перестраивает render
@@ -62,16 +69,29 @@ async function drainTranscriber() {
   ]);
 }
 
+// Долго ждать говорящего при выходе нельзя: фразы решаются по индикатору сразу,
+// вывод по смыслу — не дольше 10 с.
+async function drainSpeaker() {
+  await Promise.race([
+    speaker.drain(),
+    new Promise((resolve) => setTimeout(resolve, 10000)),
+  ]);
+}
+
 // Единственный порядок выхода: сначала отдать незаконченную фразу и распознать очереди,
-// затем писать meeting.left и перестроить файлы. Повторный вызов ждёт тот же промис.
+// затем закрыть открытые интервалы говорящего и решить последние фразы,
+// потом писать meeting.left и перестроить файлы. Повторный вызов ждёт тот же промис.
 let handle = null;
 let seg = null; // создаётся после входа; отдаёт незаконченную фразу при выходе
+let flushSpeakers = null; // создаётся после входа; закрывает открытые интервалы green-frame
 let shutdownPromise = null;
 function shutdown(reason) {
   if (!shutdownPromise) {
     shutdownPromise = (async () => {
       seg?.flush();
       await drainTranscriber();
+      flushSpeakers?.();
+      await drainSpeaker();
       finish(reason);
       render.renderNow();
       if (handle) await leaveMeeting(handle);
@@ -117,9 +137,21 @@ await startAudioCapture(handle, (samples, tEnd) => {
     log(`ошибка сегментации: ${err.message}`);
   }
 });
+
+// Индикатор говорящего DION (рамка green-frame): интервалы речи → speaker.active.
+// Опрос делает сама страница; Node только получает границы по exposeFunction.
+({ flushSpeakers } = await startSpeakerWatch(handle, config.GUEST_NAME, (interval) => {
+  try {
+    journal.append('speaker.active', interval);
+  } catch (err) {
+    log(`ошибка speaker.active: ${err.message}`);
+  }
+}, log));
 log(`СЛУШАЮ, секунд: ${config.LISTEN_SECONDS}`);
 
 await handle.page.waitForTimeout(config.LISTEN_SECONDS * 1000);
 
 await shutdown('timeout');
 log('готово: events.jsonl, transcript.md, protocol.md');
+// Таймеры обработчиков (speaker) держат цикл событий — выходим явно.
+process.exit(0);

@@ -28,7 +28,7 @@ export function createJournal(dir) {
     console.log(`[journal] восстановлено событий: ${all.length}`);
   }
 
-  // Подписчики: types — массив типов или '*'.
+  // Подписчики: types — массив типов, all — подписка на всё ('*').
   const subs = [];
   // Очередь рассылки: события, появившиеся из обработчиков, становятся после текущего.
   const queue = [];
@@ -40,7 +40,7 @@ export function createJournal(dir) {
   // очередь и рассылаются после текущего — по одному, в том же порядке, что и в all[].
   function deliverOne(event) {
     const listeners = subs.filter(
-      (s) => s.types === '*' || (Array.isArray(s.types) && s.types.includes(event.type)),
+      (s) => s.all || s.types.includes(event.type),
     );
     for (const sub of listeners) {
       try {
@@ -69,9 +69,11 @@ export function createJournal(dir) {
       return event;
     },
 
-    // Подписаться на типы событий (массив) или на все ('*'); handler(event, journal).
+    // Подписка на типы событий: массив имён, строка с одним типом или '*' на все;
+    // handler(event, journal).
     subscribe(types, handler) {
-      subs.push({ types, handler });
+      if (types === '*') subs.push({ types: [], all: true, handler });
+      else subs.push({ types: Array.isArray(types) ? [...types] : [types], all: false, handler });
     },
 
     // Копия массива всех событий журнала.

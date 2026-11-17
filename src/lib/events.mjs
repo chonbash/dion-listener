@@ -5,7 +5,7 @@ export const EVENTS = {
   'meeting.joined': { description: 'гость вошёл в комнату', fields: { room: 'комната', guestName: 'имя гостя' } },
   'meeting.left': { description: 'гость покинул встречу', fields: { reason: 'причина: timeout | signal | …' } },
   'phrase.recognized': { description: 'фраза распознана asr', fields: { start: 'начало звука (epoch ms)', end: 'конец звука (epoch ms); по start и end говорящий сопоставляется с индикатором', text: 'текст фразы' } },
-  'speaker.active': { description: 'индикатор говорящего DION', fields: { name: 'имя из индикатора', start: 'начало (epoch ms)', end: 'конец (epoch ms)' } },
+  'speaker.active': { description: 'участник говорил: интервал, пока в его плитке горела рамка говорящего green-frame (конец — по времени Node)', fields: { name: 'имя из индикатора', start: 'начало (epoch ms)', end: 'конец (epoch ms)' } },
   'speaker.resolved': { description: 'говорящий фразы определён (AD-8)', fields: { phraseT: 't события phrase.recognized', name: 'имя', source: 'indicator | inferred' } },
   'task.extracted': { description: 'задача извлечена llm', fields: { id: 'идентификатор задачи', text: 'формулировка задачи', owner: 'ответственный', due: 'срок', origin: 'откуда взята (фраза, команда)' } },
   'task.updated': { description: 'изменение задачи по id — отдельный тип, не повтор task.extracted', fields: { id: 'идентификатор задачи', text: 'новая формулировка (необязательно)', owner: 'новый ответственный (необязательно)', due: 'новый срок (необязательно)' } },
