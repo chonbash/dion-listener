@@ -1,0 +1,84 @@
+// Журнал событий встречи (AD-2, AD-11): events.jsonl дописывается и никогда не правится.
+// Запись и рассылку событий подписчикам делает только этот модуль, по одному событию за раз.
+import { appendFileSync, existsSync, readFileSync, mkdirSync } from 'node:fs';
+import { makeEvent } from './events.mjs';
+
+// Фабрика журнала: открывает (или создаёт) каталог dir и восстанавливает события из events.jsonl.
+export function createJournal(dir) {
+  mkdirSync(dir, { recursive: true });
+  const file = `${dir}/events.jsonl`;
+
+  // Восстановление после перезапуска (AD-2): читаем существующий журнал в память.
+  const all = [];
+  if (existsSync(file)) {
+    const raw = readFileSync(file, 'utf8');
+    // Повреждённый хвост (не кончается '\n') не склеиваем со следующим событием.
+    if (raw.length && !raw.endsWith('\n')) {
+      appendFileSync(file, '\n');
+      console.log('[journal] добавлен перевод строки в конец повреждённого журнала');
+    }
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        all.push(JSON.parse(line));
+      } catch {
+        console.log('[journal] пропущена повреждённая строка журнала');
+      }
+    }
+    console.log(`[journal] восстановлено событий: ${all.length}`);
+  }
+
+  // Подписчики: types — массив типов или '*'.
+  const subs = [];
+  // Очередь рассылки: события, появившиеся из обработчиков, становятся после текущего.
+  const queue = [];
+  let delivering = false;
+
+  // Рассылка по одному событию за раз: на каждом шаге берём ближайшее из очереди и
+  // вызываем подписчиков, записанных на момент шага, — добавленные во время рассылки
+  // получают только следующие события. События, появившиеся из обработчиков, встают в
+  // очередь и рассылаются после текущего — по одному, в том же порядке, что и в all[].
+  function deliverOne(event) {
+    const listeners = subs.filter(
+      (s) => s.types === '*' || (Array.isArray(s.types) && s.types.includes(event.type)),
+    );
+    for (const sub of listeners) {
+      try {
+        sub.handler(event, api);
+      } catch (err) {
+        // Ошибка обработчика не роняет рассылку.
+        console.log(`[journal] ошибка обработчика ${event.type}: ${err.message}`);
+      }
+    }
+  }
+
+  function deliverLoop() {
+    delivering = true;
+    while (queue.length) deliverOne(queue.shift());
+    delivering = false;
+  }
+
+  const api = {
+    // Дописать событие в журнал: синхронно в events.jsonl, затем рассылка по очереди.
+    append(type, fields = {}) {
+      const event = makeEvent(type, fields);
+      appendFileSync(file, JSON.stringify(event) + '\n');
+      all.push(event);
+      queue.push(event);
+      if (!delivering) deliverLoop();
+      return event;
+    },
+
+    // Подписаться на типы событий (массив) или на все ('*'); handler(event, journal).
+    subscribe(types, handler) {
+      subs.push({ types, handler });
+    },
+
+    // Копия массива всех событий журнала.
+    events() {
+      return [...all];
+    },
+  };
+
+  return api;
+}

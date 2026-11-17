@@ -1,0 +1,23 @@
+// Каталог типов событий встречи (AD-11): единственное место, где описаны типы и поля.
+// Новый тип добавляется сюда, прежде чем его начнут использовать.
+// Соглашение: тип — прошедшее время «домен.факт»; каждое событие несёт t — epoch ms по часам Node.
+export const EVENTS = {
+  'meeting.joined': { description: 'гость вошёл в комнату', fields: { room: 'комната', guestName: 'имя гостя' } },
+  'meeting.left': { description: 'гость покинул встречу', fields: { reason: 'причина: timeout | signal | …' } },
+  'phrase.recognized': { description: 'фраза распознана asr', fields: { start: 'начало (epoch ms)', end: 'конец (epoch ms)', text: 'текст фразы' } },
+  'speaker.active': { description: 'индикатор говорящего DION', fields: { name: 'имя из индикатора', start: 'начало (epoch ms)', end: 'конец (epoch ms)' } },
+  'speaker.resolved': { description: 'говорящий фразы определён (AD-8)', fields: { phraseT: 't события phrase.recognized', name: 'имя', source: 'indicator | inferred' } },
+  'task.extracted': { description: 'задача извлечена llm', fields: { id: 'идентификатор задачи', text: 'формулировка задачи', owner: 'ответственный', due: 'срок', origin: 'откуда взята (фраза, команда)' } },
+  'task.updated': { description: 'изменение задачи по id — отдельный тип, не повтор task.extracted', fields: { id: 'идентификатор задачи', text: 'новая формулировка (необязательно)', owner: 'новый ответственный (необязательно)', due: 'новый срок (необязательно)' } },
+  'task.added': { description: 'задача добавлена командой вручную', fields: { id: 'идентификатор задачи', text: 'формулировка задачи', owner: 'ответственный', due: 'срок', origin: 'откуда взята (фраза, команда)' } },
+  'goal.set': { description: 'цель встречи', fields: { goal: 'формулировка цели', source: 'start | title | inferred' } },
+  'command.recognized': { description: 'команда распознана', fields: { action: 'распознанное действие', text: 'текст команды' } },
+  'command.rejected': { description: 'команда не понята', fields: { text: 'текст команды', reason: 'причина отказа' } },
+  'model.error': { description: 'сбой вызова модели (AD-9)', fields: { role: 'llm | asr', message: 'текст ошибки' } },
+};
+
+// Событие: {...поля, t, type}. Поля не перетирают t и type. Неизвестный тип — ошибка: каталог (AD-11) нельзя обойти.
+export function makeEvent(type, fields = {}) {
+  if (!Object.hasOwn(EVENTS, type)) throw new Error(`[events] неизвестный тип события: ${type}`);
+  return { ...fields, t: Date.now(), type };
+}
