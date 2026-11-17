@@ -100,6 +100,9 @@ export function reduce(events) {
 
       case 'command.recognized':
       case 'command.rejected':
+      case 'show.started':
+      case 'show.stopped':
+      case 'show.deferred':
         state.commands.push(ev);
         break;
 

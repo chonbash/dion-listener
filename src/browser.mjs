@@ -342,6 +342,155 @@ export async function unmuteMicrophone(handle, log) {
   return ok;
 }
 
+// Показ (Эпик 4): демонстрация экрана гостем без реального экрана.
+// В странице создаётся canvas 1280×720 и подменяется navigator.mediaDevices.getDisplayMedia
+// так, чтобы она возвращала canvas.captureStream(10); нажатие #btn-screensharing-off
+// включает демонстрацию этого canvas.
+// Во время нашей демонстрации id кнопки меняется на btn-screensharing-on (нажатие останавливает);
+// когда экран показывает другой участник — btn-screensharing-disabled, начинать показ нельзя.
+// Возвращает { draw(content), start(), stop(), isSharing(), isOtherSharing() };
+// content — {title, lines} из buildShow (src/render.mjs). Ошибки Playwright — лог и false.
+export async function installShow(handle, log = () => {}) {
+  const { page } = handle;
+
+  await page.evaluate(() => {
+    if (window.__showCanvas) return; // уже установлено
+    const canvas = document.createElement('canvas');
+    canvas.width = 1280;
+    canvas.height = 720;
+    canvas.style.display = 'none';
+    document.body.appendChild(canvas);
+    window.__showCanvas = canvas;
+    const ctx = canvas.getContext('2d');
+    let last = null; // последнее содержимое для перерисовки по таймеру
+    const MAX_W = 1160; // максимальная ширина текста в px (canvas 1280, отступ 60)
+    // Обрезка по ширине в px: посимвольно по measureText, хвост — «…».
+    const fitText = (s, maxWidth) => {
+      if (ctx.measureText(s).width <= maxWidth) return s;
+      let out = '';
+      for (const ch of s) {
+        if (ctx.measureText(out + ch + '…').width > maxWidth) break;
+        out += ch;
+      }
+      return `${out}…`;
+    };
+    // Обрезка строки «суть — ответственный — срок»: если не влезает даже на минимальном
+    // шрифте, обрезаем только суть до первого « — », хвост (ответственный и срок) оставляем целиком.
+    const fitLine = (s, maxWidth) => {
+      if (ctx.measureText(s).width <= maxWidth) return s;
+      const idx = s.indexOf(' — ');
+      if (idx !== -1) {
+        const tail = s.slice(idx); // « — ответственный — срок»
+        const head = s.slice(0, idx);
+        return fitText(head, Math.max(0, maxWidth - ctx.measureText(tail).width)) + tail;
+      }
+      return fitText(s, maxWidth);
+    };
+    // Кадр: белый фон, заголовок жирным сверху, строки с общим подобранным размером шрифта от y=170.
+    window.__showDraw = (content) => {
+      last = content ?? last;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      if (!last) return;
+      ctx.fillStyle = '#1a1a1a';
+      // Заголовок: bold 56px, при необходимости уменьшать на 4px до 40px, затем обрезать.
+      const title = String(last.title ?? '');
+      let titleSize = 56;
+      ctx.font = `bold ${titleSize}px sans-serif`;
+      while (titleSize > 40 && ctx.measureText(title).width > MAX_W) {
+        titleSize -= 4;
+        ctx.font = `bold ${titleSize}px sans-serif`;
+      }
+      ctx.fillText(fitText(title, MAX_W), 60, 90);
+      // Строки: общий размер от 40px, уменьшать на 2px до 28px, пока самая широкая не влезет.
+      const lines = (last.lines ?? []).map((line) => String(line));
+      let lineSize = 40;
+      ctx.font = `${lineSize}px sans-serif`;
+      while (lineSize > 28 && lines.some((line) => ctx.measureText(line).width > MAX_W)) {
+        lineSize -= 2;
+        ctx.font = `${lineSize}px sans-serif`;
+      }
+      let y = 170;
+      for (const line of lines) {
+        ctx.fillText(fitLine(line, MAX_W), 60, y);
+        y += lineSize * 1.3;
+      }
+    };
+    window.__showDraw(null);
+    // Держим поток живым: перерисовка последнего содержимого раз в 500 мс,
+    // чтобы демонстрация не замирала (кадр в поток попадает при отрисовке).
+    setInterval(() => window.__showDraw(null), 500);
+    // Подмена демонстрации экрана: вместо реального экрана — наш canvas.
+    navigator.mediaDevices.getDisplayMedia = async () => canvas.captureStream(10);
+  }).catch((err) => log(`installShow: не удалось установить показ: ${err.message}`));
+
+  // Кнопка демонстрации по id; видимость — есть ли кнопка с этим id в DOM.
+  const visible = (id) => page.locator(`#${id}`).first().isVisible().catch(() => false);
+
+  return {
+    // Нарисовать содержимое кадра {title, lines}.
+    async draw(content) {
+      try {
+        await page.evaluate((c) => window.__showDraw(c), content);
+      } catch (err) {
+        log(`show.draw: ${err.message}`);
+      }
+    },
+
+    // Включить демонстрацию: клик #btn-screensharing-off, ждать #btn-screensharing-on.
+    // Уже идёт — true без клика; кнопка не появилась за 5 с — false.
+    async start() {
+      try {
+        if (await visible('btn-screensharing-on')) return true;
+        if (!(await visible('btn-screensharing-off'))) return false;
+        await page.locator('#btn-screensharing-off').first().click().catch((e) => log(`show.start: клик не удался: ${e.message}`));
+        await page.locator('#btn-screensharing-on').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+        const ok = await visible('btn-screensharing-on');
+        log(ok ? 'Показ включён' : 'Показ не включился: #btn-screensharing-on не появилась');
+        return ok;
+      } catch (err) {
+        log(`show.start: ${err.message}`);
+        return false;
+      }
+    },
+
+    // Выключить демонстрацию: клик #btn-screensharing-on, ждать #btn-screensharing-off до 5 с.
+    async stop() {
+      try {
+        if (!(await visible('btn-screensharing-on'))) return false;
+        await page.locator('#btn-screensharing-on').first().click().catch((e) => log(`show.stop: клик не удался: ${e.message}`));
+        await page.locator('#btn-screensharing-off').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+        const ok = !(await visible('btn-screensharing-on'));
+        log(ok ? 'Показ выключен' : 'Показ не выключился: #btn-screensharing-on не исчезла');
+        return ok;
+      } catch (err) {
+        log(`show.stop: ${err.message}`);
+        return false;
+      }
+    },
+
+    // Идёт ли наша демонстрация (в панели видна кнопка остановки).
+    async isSharing() {
+      try {
+        return await visible('btn-screensharing-on');
+      } catch (err) {
+        log(`show.isSharing: ${err.message}`);
+        return false;
+      }
+    },
+
+    // Экран занят другим участником (кнопка демонстрации неактивна).
+    async isOtherSharing() {
+      try {
+        return await visible('btn-screensharing-disabled');
+      } catch (err) {
+        log(`show.isOtherSharing: ${err.message}`);
+        return false;
+      }
+    },
+  };
+}
+
 // Код AudioWorklet-процессора: копит моно Float32 и каждые 1600 отсчётов (~100 мс при 16 кГц)
 // отправляет чанк в основной поток. Звук никуда не воспроизводится — выходной сигнал нулевой.
 const WORKLET_CODE = `

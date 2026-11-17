@@ -75,6 +75,56 @@ function fmtClock(ms) {
   return `${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+// Первая буква строки — заглавная (суть задачи в Показе и Протоколе).
+function upperFirst(s) {
+  const str = String(s ?? '');
+  return str ? str[0].toUpperCase() + str.slice(1) : str;
+}
+
+// Эллипсис: строка длиннее max — обрезается с «…» на конце.
+function clip(s, max) {
+  const str = String(s ?? '');
+  return str.length > max ? `${str.slice(0, Math.max(0, max - 1))}…` : str;
+}
+
+// Показ (Эпик 4): состояние → содержимое кадра демонстрации. Чистая функция:
+// только state и действие, без ввода-вывода. title + lines рисует canvas из src/browser.mjs.
+// Показываемые строки краткие (кадр 1280×720), поэтому длинный текст срезается эллипсисом.
+export function buildShow(state, action) {
+  if (action === 'show_tasks') {
+    const MAX_TASKS = 10;
+    const tasks = [...state.tasks.values()];
+    if (!tasks.length) return { title: 'Задачи встречи', lines: ['Задач пока нет'] };
+    const shown = tasks.slice(0, MAX_TASKS);
+    const lines = shown.map((task, i) => {
+      const manual = task.origin === 'manual' ? ' (ручная)' : '';
+      return `${i + 1}. ${clip(upperFirst(task.text), 60)} — ${task.owner} — ${task.due}${manual}`;
+    });
+    if (tasks.length > MAX_TASKS) lines.push(`…и ещё ${tasks.length - MAX_TASKS}`);
+    return { title: 'Задачи встречи', lines };
+  }
+
+  // chronology: цель, темы, хайлайты. Всего не больше 14 строк — лишние обрезаются с «…».
+  const MAX_LINES = 14;
+  const lines = [`Цель: ${state.goal || 'не определена'}`, '', 'Темы:'];
+  if (state.topics.length) {
+    for (const topic of state.topics) lines.push(`  ${fmtClock(topic.t)} — ${clip(topic.title, 45)}`);
+  } else {
+    lines.push('  пока нет');
+  }
+  lines.push('', 'Хайлайты:');
+  if (state.highlights.length) {
+    for (const h of state.highlights) lines.push(`  • ${clip(h.text, 55)}`);
+  } else {
+    lines.push('  пока нет');
+  }
+  if (lines.length > MAX_LINES) {
+    lines.length = MAX_LINES;
+    lines[MAX_LINES - 1] = '…';
+  }
+  return { title: 'Хронология', lines };
+}
+
 // protocol.md: цель, задачи, хронология, журнал команд, сбои моделей. Только Markdown (FR-15).
 function renderProtocol(state) {
   const started = state.joinedAt ?? state.phrases[0]?.start ?? null;
@@ -99,7 +149,7 @@ function renderProtocol(state) {
     lines.push('| Суть | Ответственный | Срок | Тип |', '| --- | --- | --- | --- |');
     for (const task of state.tasks.values()) {
       const kind = task.origin === 'manual' ? 'ручная' : 'авто';
-      lines.push(`| ${cell(task.text)} | ${cell(task.owner)} | ${cell(task.due)} | ${kind} |`);
+      lines.push(`| ${cell(upperFirst(task.text))} | ${cell(task.owner)} | ${cell(task.due)} | ${kind} |`);
     }
   } else {
     lines.push('Задач пока нет.');
@@ -136,15 +186,26 @@ function renderProtocol(state) {
     '',
   );
   if (state.commands.length) {
-    // Строка команды: «HH:MM — действие — «текст»»; отклонённая — «отклонена: причина».
+    // Строка журнала: «HH:MM — …» — локальное время события (ev.t); события в порядке журнала.
+    // Отклонённая команда — «отклонена: причина».
     for (const ev of state.commands) {
-      const time = fmtClock(ev.phraseT ?? ev.t);
-      const text = cell(ev.text ?? '');
-      if (ev.type === 'command.recognized') {
-        const action = COMMAND_ACTIONS[ev.action] ?? ev.action ?? '';
-        lines.push(`- ${time} — ${action} — «${text}»`);
+      const time = fmtClock(ev.t);
+      if (ev.type === 'show.started') {
+        // Задержка показа — десятые доли секунды, через запятую.
+        const lat = Number.isFinite(ev.latencyMs) ? ` (задержка ${(ev.latencyMs / 1000).toFixed(1).replace('.', ',')} с)` : '';
+        lines.push(`- ${time} — показано на экране${lat}`);
+      } else if (ev.type === 'show.stopped') {
+        lines.push(`- ${time} — Показ выключен`);
+      } else if (ev.type === 'show.deferred') {
+        lines.push(`- ${time} — экран занят другим участником, ответ ждёт`);
       } else {
-        lines.push(`- ${time} — отклонена: ${ev.reason ?? ''} — «${text}»`);
+        const text = cell(ev.text ?? '');
+        if (ev.type === 'command.recognized') {
+          const action = COMMAND_ACTIONS[ev.action] ?? ev.action ?? '';
+          lines.push(`- ${time} — ${action} — «${text}»`);
+        } else {
+          lines.push(`- ${time} — отклонена: ${ev.reason ?? ''} — «${text}»`);
+        }
       }
     }
   } else {
@@ -212,6 +273,9 @@ export function createRender({ journal, dir, log }) {
     'highlight.added',
     'command.recognized',
     'command.rejected',
+    'show.started',
+    'show.stopped',
+    'show.deferred',
     'meeting.joined',
     'meeting.left',
     'model.error',
