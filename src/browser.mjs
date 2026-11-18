@@ -43,6 +43,12 @@ export async function joinMeeting(config, log, opts = {}) {
     const browser = await chromium.launch({
       headless: true,
       timeout: LAUNCH_TIMEOUT_MS,
+      // по умолчанию Playwright сам закрывает браузер по SIGTERM — тогда shutdown
+      // не успевает отправить итог в чат, выключить Показ и выйти из комнаты;
+      // браузер закрывает только наш shutdown (leaveMeeting)
+      handleSIGTERM: false,
+      handleSIGINT: false,
+      handleSIGHUP: false,
       args: [
         '--use-fake-ui-for-media-stream',
         '--use-fake-device-for-media-stream',
@@ -349,6 +355,19 @@ export async function getMeetingTitle(handle, room) {
   } catch {
     return null;
   }
+}
+
+// Замок действий страницы (UI mutex): чат и Показ работают в одной странице параллельно
+// (бот печатает в чат, в это время включается/выключается демонстрация) и клики
+// мешают друг другу. Очередь промисов хранится в WeakMap по page: действия
+// (uiLock(page, fn)) выполняются строго по одному, по порядку вызова.
+const uiQueues = new WeakMap();
+export function uiLock(page, fn) {
+  const prev = uiQueues.get(page) ?? Promise.resolve();
+  const run = prev.then(fn, fn); // предыдущее действие могло упасть — следующее всё равно выполняется
+  // Цепочка не рвётся: ошибка действия уходит вызывающему, очередь живёт дальше.
+  uiQueues.set(page, run.then(() => {}, () => {}));
+  return run;
 }
 
 // Выход из встречи: закрыть браузер.
@@ -776,35 +795,51 @@ export async function installShow(handle, log = () => {}, dir = null) {
     },
 
     // Включить демонстрацию: клик #btn-screensharing-off, ждать #btn-screensharing-on.
-    // Уже идёт — true без клика; кнопка не появилась за 5 с — false.
+    // Уже идёт — true без клика; кнопка не появилась за 5 с — одна повторная попытка
+    // клика (под тем же замком), и всё ещё нет — false.
+    // Всё под uiLock: не переплетается с набором текста в чате.
     async start() {
-      try {
-        if (await visible('btn-screensharing-on')) return true;
-        if (!(await visible('btn-screensharing-off'))) return false;
-        await page.locator('#btn-screensharing-off').first().click({ timeout: CLICK_TIMEOUT }).catch((e) => log(`show.start: клик не удался: ${e.message}`));
-        await page.locator('#btn-screensharing-on').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
-        const ok = await visible('btn-screensharing-on');
-        log(ok ? 'Показ включён' : 'Показ не включился: #btn-screensharing-on не появилась');
-        return ok;
-      } catch (err) {
-        log(`show.start: ${err.message}`);
-        return false;
-      }
+      return uiLock(page, async () => {
+        try {
+          if (await visible('btn-screensharing-on')) return true;
+          if (!(await visible('btn-screensharing-off'))) return false;
+          await page.locator('#btn-screensharing-off').first().click({ timeout: CLICK_TIMEOUT }).catch((e) => log(`show.start: клик не удался: ${e.message}`));
+          let ok = false;
+          try {
+            await page.locator('#btn-screensharing-on').first().waitFor({ state: 'visible', timeout: 5000 });
+            ok = true;
+          } catch {
+            // За 5 с кнопка не появилась: одна повторная попытка клика под тем же замком.
+            log('Показ: повторная попытка');
+            await page.locator('#btn-screensharing-off').first().click({ timeout: CLICK_TIMEOUT }).catch((e) => log(`show.start: клик не удался: ${e.message}`));
+            await page.locator('#btn-screensharing-on').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+            ok = await visible('btn-screensharing-on');
+          }
+          log(ok ? 'Показ включён' : 'Показ не включился: #btn-screensharing-on не появилась');
+          return ok;
+        } catch (err) {
+          log(`show.start: ${err.message}`);
+          return false;
+        }
+      });
     },
 
     // Выключить демонстрацию: клик #btn-screensharing-on, ждать #btn-screensharing-off до 5 с.
+    // Под uiLock — не переплетается с чатом.
     async stop() {
-      try {
-        if (!(await visible('btn-screensharing-on'))) return false;
-        await page.locator('#btn-screensharing-on').first().click({ timeout: CLICK_TIMEOUT }).catch((e) => log(`show.stop: клик не удался: ${e.message}`));
-        await page.locator('#btn-screensharing-off').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
-        const ok = !(await visible('btn-screensharing-on'));
-        log(ok ? 'Показ выключен' : 'Показ не выключился: #btn-screensharing-on не исчезла');
-        return ok;
-      } catch (err) {
-        log(`show.stop: ${err.message}`);
-        return false;
-      }
+      return uiLock(page, async () => {
+        try {
+          if (!(await visible('btn-screensharing-on'))) return false;
+          await page.locator('#btn-screensharing-on').first().click({ timeout: CLICK_TIMEOUT }).catch((e) => log(`show.stop: клик не удался: ${e.message}`));
+          await page.locator('#btn-screensharing-off').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+          const ok = !(await visible('btn-screensharing-on'));
+          log(ok ? 'Показ выключен' : 'Показ не выключился: #btn-screensharing-on не исчезла');
+          return ok;
+        } catch (err) {
+          log(`show.stop: ${err.message}`);
+          return false;
+        }
+      });
     },
 
     // Идёт ли наша демонстрация (в панели видна кнопка остановки).
@@ -862,6 +897,204 @@ export async function installShow(handle, log = () => {}, dir = null) {
         return null;
       }
     },
+  };
+}
+
+// Чат встречи (Эпик 6): чтение сообщений участников и отправка ответов гостем.
+// Проверено в DION: чат открывается кнопкой button[aria-label="Чат"]; поле ввода —
+// [data-testid="chats_input_text"] (DIV contenteditable); отправка —
+// [data-testid="chats_send_message"]; сообщение — [data-testid="chats_message_item"],
+// внутри chats_message_author / chats_message_text / chats_message_time.
+// Опрос ленты делает сама страница setInterval 1000 мс — Node не вызывает page.evaluate
+// в цикле (частый evaluate роняет Chromium). Сообщения, существовавшие до установки,
+// помечаются без вызова onMessage (старую переписку не обрабатываем).
+// Дедупликация не по DOM: DION перерисовывает ленту, узлы создаются заново, и по
+// dataset одно и то же сообщение читалось бы новым. Ключ сообщения — автор + время
+// (chats_message_time) + текст + порядковый номер одинаковых в ленте; множество
+// виденных ключей живёт в странице (window) и заполняется уже существующими
+// сообщениями при установке.
+// У подряд идущих сообщений одного автора DION показывает автора только у первого
+// (у остальных chats_message_author нет) — автор такого сообщения берётся от
+// ближайшего предыдущего сообщения с автором; с пустым итоговым автором сообщение
+// наружу не передаётся.
+// onMessage({author, text}) — новое сообщение; свои сообщения (author === guestName)
+// в onMessage не передаются.
+// Возвращает { send(text) }; ошибки Playwright — лог и false.
+export async function installChat(handle, guestName, onMessage, log = () => {}) {
+  const { page } = handle;
+  const CHAT_MAX_CHARS = 1500; // длиннее — режем по строкам на несколько сообщений
+
+  await page.exposeFunction('__dionChat', ({ author, text }) => {
+    // Свое сообщение пришло бы и в ленту — на всякий случай не передаём наружу.
+    if (author === guestName) return;
+    onMessage({ author, text });
+  });
+
+  // Чат открыт, если видно поле ввода; иначе клик по кнопке «Чат» и ждать поле до 5 с.
+  async function ensureOpen() {
+    const input = page.locator('[data-testid="chats_input_text"]').first();
+    if (await input.isVisible().catch(() => false)) return true;
+    await page.locator('button[aria-label="Чат"]').first().click({ timeout: 3000 })
+      .catch((e) => log(`chat: клик по кнопке «Чат» не удался: ${e.message}`));
+    await input.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+    const ok = await input.isVisible().catch(() => false);
+    if (!ok) log('chat: поле ввода чата не появилось');
+    return ok;
+  }
+
+  // Лента чата есть в DOM только при открытой панели — открыть до первого опроса,
+  // чтобы он пометил как старую именно переписку, видимую на момент установки.
+  if (!(await ensureOpen())) {
+    log('installChat: чат не открылся, команды из чата недоступны');
+  }
+
+  const started = await page.evaluate(async ({ guest }) => {
+    if (window.__dionChatWatch) return false; // уже запущен
+    window.__dionChatWatch = true;
+    // Виденные ключи сообщений живут в странице: переживают перерисовки ленты.
+    const seen = new Set();
+    const textOf = (root, testid) =>
+      (root?.querySelector(`[data-testid="${testid}"]`)?.innerText || '').trim();
+    // Ключ сообщения: автор + время (chats_message_time) + текст + порядковый номер
+    // одинаковых таких сообщений в ленте. По DOM-узлу судить нельзя: DION
+    // перерисовывает ленту, и новые узлы без отметок читались бы как новые сообщения.
+    const keyOf = (el, counts) => {
+      const author = textOf(el, 'chats_message_author');
+      const time = textOf(el, 'chats_message_time');
+      const text = textOf(el, 'chats_message_text');
+      const base = `${author}\u0000${time}\u0000${text}`;
+      const n = (counts.get(base) || 0) + 1;
+      counts.set(base, n);
+      return `${base}\u0000${n}`;
+    };
+    // Первый проход: всё, что уже в ленте, помечаем без вызова onMessage.
+    let first = true;
+    setInterval(() => {
+      let items;
+      try {
+        items = [...document.querySelectorAll('[data-testid="chats_message_item"]')];
+      } catch {
+        return; // DOM перестроился — дождёмся следующего опроса
+      }
+      // Номера одинаковых ключей считаются по всей ленте за один проход.
+      const counts = new Map();
+      // Автор ближайшего предыдущего сообщения с chats_message_author: у подряд
+      // идущих сообщений одного автора DION показывает автора только у первого.
+      let lastAuthor = '';
+      for (const el of items) {
+        const key = keyOf(el, counts);
+        const author = textOf(el, 'chats_message_author') || lastAuthor;
+        if (textOf(el, 'chats_message_author')) lastAuthor = author;
+        if (seen.has(key)) continue; // уже обработано (в т.ч. старая переписка)
+        seen.add(key);
+        if (first) continue; // старая переписка — только помечаем
+        const text = textOf(el, 'chats_message_text');
+        if (!text) continue;
+        // Пустой итоговый автор (в ленте ещё не было ни одного сообщения с автором) —
+        // не передаём: иначе бот читает свои ответы («в чате от : …»).
+        if (!author) continue;
+        if (author === guest) continue; // своё сообщение наружу не передаём
+        window.__dionChat({ author, text });
+      }
+      first = false;
+    }, 1000);
+    return true;
+  }, { guest: guestName }).catch((err) => {
+    log(`installChat: не удалось запустить опрос чата: ${err.message}`);
+    return false;
+  });
+  if (!started) log('installChat: опрос чата не запущен');
+
+  // Раз в 15 с Node сам открывает чат: лента существует в DOM только при открытой
+  // панели, а участник мог закрыть её после установки. Под uiLock: во время отправки
+  // и Показа не трогать панель.
+  const keepOpen = setInterval(() => {
+    uiLock(page, () => ensureOpen()).catch(() => {});
+  }, 15000);
+
+  // Набрать один текст в поле и отправить: клик по полю, строки через insertText,
+  // между строками Shift+Enter, клик по кнопке отправки (timeout 3000).
+  async function sendOne(text) {
+    const input = page.locator('[data-testid="chats_input_text"]').first();
+    await input.click({ timeout: 3000 });
+    const lines = String(text).split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (i > 0) await page.keyboard.press('Shift+Enter'); // перенос строки без отправки
+      if (lines[i]) await page.keyboard.insertText(lines[i]);
+    }
+    await page.locator('[data-testid="chats_send_message"]').first().click({ timeout: 3000 });
+  }
+
+  // Подтверждение доставки: до 3000 мс ждать в ленте chats_message_item, чей
+  // chats_message_text содержит первую строку отправленного текста. Страница при
+  // выходе закрывается за миллисекунды, и без ожидания последнее сообщение могло
+  // не уйти. true — сообщение появилось в ленте; false — нет.
+  async function waitDelivered(text) {
+    const firstLine = String(text).split('\n')[0].trim();
+    if (!firstLine) return true; // без текста подтверждать нечем
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const found = await page.evaluate((needle) =>
+        [...document.querySelectorAll('[data-testid="chats_message_item"]')].some(
+          (el) => (el.querySelector('[data-testid="chats_message_text"]')?.innerText || '')
+            .includes(needle),
+        ), firstLine).catch(() => false);
+      if (found) return true;
+      await page.waitForTimeout(200);
+    }
+    return false;
+  }
+
+  // Отправка под замком (вызывается только через uiLock в send ниже): разбить текст на
+  // части и отправить каждую, дождавшись доставки.
+  async function sendLocked(text) {
+    try {
+      const parts = [];
+      let current = '';
+      for (const line of String(text ?? '').split('\n')) {
+        if (current && current.length + 1 + line.length > CHAT_MAX_CHARS) {
+          parts.push(current);
+          current = line;
+        } else {
+          current = current ? `${current}\n${line}` : line;
+        }
+      }
+      if (current) parts.push(current);
+      if (!parts.length || !parts.some((p) => p.trim())) {
+        log('chat.send: пустой текст');
+        return false;
+      }
+      for (const part of parts) {
+        if (!(await ensureOpen())) {
+          log('chat.send: не открылось поле ввода чата');
+          return false;
+        }
+        await sendOne(part);
+        if (!(await waitDelivered(part))) {
+          log('chat.send: доставка не подтверждена');
+          return false;
+        }
+      }
+      return true;
+    } catch (err) {
+      log(`chat.send: ошибка отправки: ${err.message}`);
+      return false;
+    }
+  }
+
+  return {
+    // Остановить присмотр за панелью чата (очистить интервал).
+    stop() {
+      clearInterval(keepOpen);
+    },
+    // Отправить текст в чат. Длинный (> 1500 символов) делим по строкам на несколько
+    // сообщений; строка, которая одна длиннее лимита, уходит как есть (дальше режет DION).
+    // Поле ввода проверяется перед каждой частью: чат могли закрыть между частями —
+    // ensureOpen снова откроет его кнопкой «Чат».
+    // true — все части отправлены; ошибка — лог с её текстом и false.
+    // send() целиком (включая ожидание доставки) под uiLock: набор текста в чат
+    // не переплетается с кликами Показа.
+    send: (text) => uiLock(page, () => sendLocked(text)),
   };
 }
 

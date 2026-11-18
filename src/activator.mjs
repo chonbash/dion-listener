@@ -6,7 +6,8 @@
 // command.rejected {text, reason, phraseT} (FR-11), на экран ничего.
 // silent (тихий режим): команды Показа (show_tasks, chronology) отклоняются сразу —
 // экран бот не показывает; «добавь задачу» работает как обычно.
-import { findActivator, parseAction, parseAddTaskText, normalize } from './lib/command.mjs';
+// Команды из чата (Эпик 6, история 6.2): тот же silent; парсит parseChatCommand.
+import { findActivator, parseAction, parseAddTaskText, normalize, parseChatCommand } from './lib/command.mjs';
 
 // Сколько ждать действие после фразы «только Активатор» (от конца её звука).
 const ACTION_WAIT_MS = 6000;
@@ -119,5 +120,39 @@ export function createActivator({ journal, log, silent = false }) {
     }
     const text = result.action === 'add_task' ? parseAddTaskText(ev.text) : ev.text;
     acceptAction(result.action, text, ev.t);
+  });
+
+  // Команды из чата (история 6.2): сообщение с префиксом «друг» — та же Команда,
+  // что после Активатора в голосе, но без ожидания действия следующей фразой.
+  // Чат — не источник задач: сообщение без префикса не отклоняется и не разбирается.
+  journal.subscribe('chat.received', (ev) => {
+    const parsed = parseChatCommand(ev.text);
+    if (!parsed) return; // не команда — обычное сообщение чата, в журнал команд не идёт
+    if (parsed.action === null) {
+      journal.append('command.rejected', {
+        text: ev.text,
+        reason: 'действие не распознано',
+        source: 'chat',
+      });
+      log(`команда из чата отклонена: действие не распознано — «${ev.text}»`);
+      return;
+    }
+    if ((parsed.action === 'show_tasks' || parsed.action === 'chronology') && silent) {
+      journal.append('command.rejected', {
+        text: ev.text,
+        reason: 'тихий режим',
+        source: 'chat',
+      });
+      log(`команда из чата отклонена: тихий режим — «${ev.text}»`);
+      return;
+    }
+    journal.append('command.recognized', {
+      action: parsed.action,
+      // Текст команды — исходное сообщение целиком (parsed.text — только остаток
+      // после префикса «друг», в журнале и экране он был бы обрезан).
+      text: ev.text,
+      source: 'chat',
+    });
+    log(`команда из чата: ${parsed.action} — «${ev.text}»`);
   });
 }

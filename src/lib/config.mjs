@@ -41,6 +41,8 @@ export const config = {
   // Тихий режим: только слушает — без демонстрации экрана и реакции на команды экраном.
   // '1' или 'true' (без регистра) — true; по умолчанию false.
   SILENT: ['1', 'true'].includes(String(process.env.SILENT ?? '').trim().toLowerCase()),
+  // Итог встречи в чат при выходе из тихого режима (по умолчанию false — в тишине молчит).
+  SILENT_SUMMARY: ['1', 'true'].includes(String(process.env.SILENT_SUMMARY ?? '').trim().toLowerCase()),
   OUT_ROOT,
   room,
   // Текст ошибки парсинга ROOM_URL (null, если ссылка корректна).
