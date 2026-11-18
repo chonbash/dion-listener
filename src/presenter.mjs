@@ -31,8 +31,8 @@ export function createPresenter({ journal, log, show, buildShow, silent = false 
 
   journal.subscribe('command.recognized', (ev) => {
     if (ev.action === 'add_task') {
-      // FR-9: запоминаем команду ручной задачи — её phraseT нужен подписке на task.added.
-      manualCommand = { phraseT: ev.phraseT ?? null };
+      // FR-9: запоминаем команду ручной задачи — её phraseT и source нужны подписке на task.added.
+      manualCommand = { phraseT: ev.phraseT ?? null, source: ev.source };
       return;
     }
     if (ev.action !== 'show_tasks' && ev.action !== 'chronology') return;
@@ -40,11 +40,13 @@ export function createPresenter({ journal, log, show, buildShow, silent = false 
     // Ожидание чужой демонстрации: новая команда заменяет ожидающую (старая не обрабатывается).
     if (pending) {
       log(`команда «${ev.action}» заменяет ожидающую «${pending.action}»`);
-      // Вытесненная команда отклоняется с её исходным текстом из command.recognized.
+      // Вытесненная команда отклоняется с её исходным текстом из command.recognized
+      // (source — если команда пришла из чата).
       journal.append('command.rejected', {
         text: pending.text,
         reason: 'заменена следующей командой',
         phraseT: pending.phraseT,
+        ...(pending.source === 'chat' ? { source: 'chat' } : {}),
       });
       pending.replaced = true; // ожидание поймёт, что его вытеснили, и не будет отклонять команду второй раз
       pending.finish('replaced'); // завершение как при опросе: очищает интервал, снимает pending, резолвит один раз
@@ -121,6 +123,9 @@ export function createPresenter({ journal, log, show, buildShow, silent = false 
     const action = ev.action;
     const phraseT = ev.phraseT ?? null;
     const text = ev.text ?? '';
+    // source команды (chat) — отказы ниже пишем её в command.rejected: chatter (FR-11)
+    // отвечает в чат только на отказы чатовых команд.
+    const source = ev.source;
 
     // (a) содержимое из текущего состояния (AD-11)
     const content = buildShow(reduce(journal.events()), action);
@@ -146,7 +151,7 @@ export function createPresenter({ journal, log, show, buildShow, silent = false 
         // entry.action — действие ожидающей команды: по нему замена узнаёт, что ожидание живо;
         // entry.text и entry.phraseT — исходные текст и фраза для отклонения при вытеснении;
         // entry.replaced — выставлен заменой: отклонение уже записано, второе не нужно.
-        const entry = { resolve, action, text, phraseT, done: false, replaced: false };
+        const entry = { resolve, action, text, phraseT, source, done: false, replaced: false };
         // entry.finish — то же завершение, что и внутри опроса: очищает интервал и снимает pending.
         const deadline = Date.now() + DEFER_SECONDS * 1000;
         let timer = null;
@@ -191,6 +196,7 @@ export function createPresenter({ journal, log, show, buildShow, silent = false 
             text,
             reason: 'экран занят другим участником',
             phraseT,
+            ...(source === 'chat' ? { source } : {}),
           });
           log(`команда отклонена: экран занят другим участником (${action})`);
         }
@@ -212,6 +218,7 @@ export function createPresenter({ journal, log, show, buildShow, silent = false 
         text: '',
         reason: 'не удалось включить демонстрацию',
         phraseT,
+        ...(source === 'chat' ? { source } : {}),
       });
       log(`команда отклонена: не удалось включить демонстрацию (${action})`);
     }
