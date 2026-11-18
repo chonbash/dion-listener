@@ -224,11 +224,17 @@ try {
 const title = await getMeetingTitle(handle, config.room);
 
 // meeting.joined — только если в восстановленном журнале его ещё нет.
+// При продолжении прерванной встречи joined уже есть — дописываем meeting.mode
+// с текущим режимом: состояние (state.silent) строится по последнему meeting.mode.
 if (!journal.events().some((e) => e.type === 'meeting.joined')) {
   journal.append('meeting.joined', {
     room: config.room,
     guestName: config.GUEST_NAME,
     ...(title ? { title } : {}),
+    ...(config.SILENT ? { silent: true } : {}),
+  });
+} else {
+  journal.append('meeting.mode', {
     ...(config.SILENT ? { silent: true } : {}),
   });
 }
@@ -263,6 +269,7 @@ try {
         log: (msg) => console.log(`[presenter] ${msg}`),
         show,
         buildShow,
+        silent: config.SILENT,
       });
     } catch (err) {
       log(`не удалось установить показ: ${err.message}`);

@@ -8,6 +8,7 @@
 // Команды обрабатываются по одной; новая команда, пришедшая во время ожидания чужой
 // демонстрации, заменяет ожидающую. Остановка по таймеру 30 с идёт через ту же очередь.
 // Ошибки не роняют обработчик — только лог.
+// silent (вторая защита после activator): в тихом режиме подписчики ничего не показывают.
 import { reduce } from './lib/state.mjs';
 
 const SHOW_SECONDS = 30; // сколько секунд держать Показ (FR-12)
@@ -21,7 +22,7 @@ function snapshotName(journal, action) {
   return `show-${String(n).padStart(2, '0')}-${action}.png`;
 }
 
-export function createPresenter({ journal, log, show, buildShow }) {
+export function createPresenter({ journal, log, show, buildShow, silent = false }) {
   let stopped = false; // выход: обработку и таймеры больше не заводим
   let queue = Promise.resolve(); // очередь: команды и остановки обрабатываются по одной
   let pending = null; // команда, ждущая освобождения чужого экрана
@@ -35,7 +36,7 @@ export function createPresenter({ journal, log, show, buildShow }) {
       return;
     }
     if (ev.action !== 'show_tasks' && ev.action !== 'chronology') return;
-    if (stopped) return;
+    if (stopped || silent) return;
     // Ожидание чужой демонстрации: новая команда заменяет ожидающую (старая не обрабатывается).
     if (pending) {
       log(`команда «${ev.action}» заменяет ожидающую «${pending.action}»`);
@@ -58,7 +59,7 @@ export function createPresenter({ journal, log, show, buildShow }) {
   // иначе включить. phraseT — из последней команды add_task, если она была; иначе null.
   journal.subscribe('task.added', (ev) => {
     if (ev.origin !== 'manual') return;
-    if (stopped) return;
+    if (stopped || silent) return;
     const phraseT = manualCommand ? manualCommand.phraseT : null;
     queue = queue.then(() => handleShow({ action: 'show_tasks', phraseT, text: '' })).catch((err) => {
       log(`ошибка обработки Показа задач (FR-9): ${err.message}`);

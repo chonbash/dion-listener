@@ -37,10 +37,12 @@ export async function joinMeeting(config, log, opts = {}) {
   // Кидает JoinFailed (не вошли) или любую другую ошибку (упала страница/браузер).
   // last — ссылка на {browser, page} текущей попытки: наружу они не возвращаются,
   // но по ним закрывается браузер и снимается скриншот после падения.
+  const LAUNCH_TIMEOUT_MS = 60000; // таймауты запуска браузера, контекста и перехода
   let last;
   async function attemptJoin() {
     const browser = await chromium.launch({
       headless: true,
+      timeout: LAUNCH_TIMEOUT_MS,
       args: [
         '--use-fake-ui-for-media-stream',
         '--use-fake-device-for-media-stream',
@@ -55,19 +57,14 @@ export async function joinMeeting(config, log, opts = {}) {
       userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       viewport: { width: 1440, height: 900 },
       permissions: ['microphone', 'camera'],
-    });
+    }, { timeout: LAUNCH_TIMEOUT_MS });
     const page = await context.newPage();
     last.page = page;
     page.on('console', (m) => { if (/error/i.test(m.type())) log(`[page] ${m.text().slice(0, 200)}`); });
 
-    try {
-      await page.goto(config.ROOM_URL, { waitUntil: 'domcontentloaded' });
-    } catch (err) {
-      await shot(page, 'goto-failed');
-      await browser.close();
-      throw new JoinFailed(`переход по ссылке не удался: ${err.message}`);
-    }
-    await page.waitForTimeout(5000);
+    // Ошибка перехода (в т.ч. таймаут) — повод для второй попытки, как падение страницы,
+    // поэтому ошибка уходит наружу как есть; браузер закрывает вызывающий.
+    await page.goto(config.ROOM_URL, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT_MS });
     await shot(page, 'opened');
 
     // Гостевой вход: заполняем видимые текстовые поля именем и жмём кнопку входа.
@@ -103,7 +100,8 @@ export async function joinMeeting(config, log, opts = {}) {
       [...document.querySelectorAll('audio')].some((a) => a.srcObject && a.srcObject.getAudioTracks().length));
     if (!started) {
       await shot(page, 'failed');
-      await browser.close();
+      // close мог упасть (браузер уже мёртв) — это не отменяет JoinFailed.
+      await browser.close().catch(() => {});
       throw new JoinFailed('нет входящего аудио');
     }
 
@@ -116,8 +114,9 @@ export async function joinMeeting(config, log, opts = {}) {
     result = await attemptJoin();
   } catch (err) {
     if (err instanceof JoinFailed) throw err;
-    // Страница/браузер упали (например «Target crashed» в locator.count/page.evaluate):
-    // закрываем браузер первой попытки (с .catch: он мог упасть) и пробуем с нуля.
+    // Страница/браузер упали или переход не удался (например «Target crashed»
+    // в locator.count/page.evaluate, ошибка page.goto):
+    // закрываем браузер первой попытки (с .catch: он мог упасть или зависнуть) и пробуем с нуля.
     log(`[browser] страница упала при входе: ${err.message}, повторяю с новым браузером`);
     await last?.browser.close().catch(() => {});
     try {
