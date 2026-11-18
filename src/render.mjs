@@ -3,6 +3,7 @@
 // Перестраивает оба файла целиком по подписке на журнал; пишет атомарно: временный файл + rename.
 import { renameSync, writeFileSync } from 'node:fs';
 import { reduce } from './lib/state.mjs';
+import { formatFull, formatShort, resolveDue } from './lib/dates.mjs';
 
 // Значение → ячейка markdown-таблицы: без труб и переносов.
 function cell(value) {
@@ -81,55 +82,57 @@ function upperFirst(s) {
   return str ? str[0].toUpperCase() + str.slice(1) : str;
 }
 
-// Эллипсис: строка длиннее max — обрезается с «…» на конце.
-function clip(s, max) {
-  const str = String(s ?? '');
-  return str.length > max ? `${str.slice(0, Math.max(0, max - 1))}…` : str;
+// Показ (Эпик 4): состояние → содержимое кадра демонстрации. Чистая функция:
+// только state и действие, без ввода-вывода. sections рисует canvas из src/browser.mjs.
+// Здесь никакой обрезки и лимитов: текст целиком, раскладка в кадр — при отрисовке.
+
+// Дата срока задачи или null (срок не сводится к дате). База — день встречи:
+// joinedAt, а если встречи ещё нет в журнале — первая фраза.
+function dueDate(state, task) {
+  const base = state.joinedAt ?? state.phrases[0]?.start;
+  return resolveDue(task.due, base ?? Date.now())?.date ?? null;
 }
 
-// Показ (Эпик 4): состояние → содержимое кадра демонстрации. Чистая функция:
-// только state и действие, без ввода-вывода. title + lines рисует canvas из src/browser.mjs.
-// Показываемые строки краткие (кадр 1280×720), поэтому длинный текст срезается эллипсисом.
+// Секция «Highlights» для show_tasks и chronology: хайлайты в порядке появления,
+// meta — время «HH:MM». Пусто — один item-заглушка.
+function highlightSection(state) {
+  const items = state.highlights.map((h) => ({ text: `• ${h.text}`, meta: fmtClock(h.t) }));
+  if (!items.length) items.push({ text: 'Пока нет', meta: '' });
+  return { title: 'Highlights', items };
+}
+
 export function buildShow(state, action) {
   if (action === 'show_tasks') {
-    const MAX_TASKS = 10;
+    // «Задачи»: все задачи по порядку; meta — «ответственный · срок · тип».
     const tasks = [...state.tasks.values()];
-    if (!tasks.length) return { title: 'Задачи встречи', lines: ['Задач пока нет'] };
-    const shown = tasks.slice(0, MAX_TASKS);
-    const lines = shown.map((task, i) => {
+    const taskItems = tasks.map((task, i) => {
       // Тип задачи (FR-8): из разговора или добавленная Командой.
-      const kind = task.origin === 'manual' ? ' (ручная)' : ' (авто)';
-      return `${i + 1}. ${clip(upperFirst(task.text), 60)} — ${task.owner} — ${task.due}${kind}`;
+      const kind = task.origin === 'manual' ? 'ручная' : 'авто';
+      // Срок — краткая календарная дата; если свести нельзя — исходная формулировка.
+      const date = dueDate(state, task);
+      const due = date ? formatShort(date) : task.due;
+      return {
+        text: `${i + 1}. ${upperFirst(task.text)}`,
+        meta: `${task.owner} · ${due} · ${kind}`,
+      };
     });
-    if (tasks.length > MAX_TASKS) lines.push(`…и ещё ${tasks.length - MAX_TASKS}`);
-    return { title: 'Задачи встречи', lines };
+    if (!taskItems.length) taskItems.push({ text: 'Задач пока нет', meta: '' });
+    return { sections: [{ title: 'Задачи', items: taskItems }, highlightSection(state)] };
   }
 
-  // chronology: цель, темы, хайлайты. Показываем только последние, иначе старые хайлайты
-  // вытесняют новые из кадра: не больше 6 тем и 5 хайлайтов, свернутые — одной строкой.
-  const MAX_TOPICS = 6;
-  const MAX_HIGHLIGHTS = 5;
-  const lines = [`Цель: ${state.goal || 'не определена'}`, '', 'Темы:'];
-  if (state.topics.length) {
-    const hiddenTopics = state.topics.length - MAX_TOPICS;
-    if (hiddenTopics > 0) lines.push(`  …ещё ${hiddenTopics} раньше`);
-    for (const topic of state.topics.slice(-MAX_TOPICS)) {
-      lines.push(`  ${fmtClock(topic.t)} — ${clip(topic.title, 45)}`);
-    }
-  } else {
-    lines.push('  пока нет');
-  }
-  lines.push('', 'Хайлайты:');
-  if (state.highlights.length) {
-    const hiddenHighlights = state.highlights.length - MAX_HIGHLIGHTS;
-    if (hiddenHighlights > 0) lines.push(`  …ещё ${hiddenHighlights} раньше`);
-    for (const h of state.highlights.slice(-MAX_HIGHLIGHTS)) {
-      lines.push(`  • ${clip(h.text, 55)}`);
-    }
-  } else {
-    lines.push('  пока нет');
-  }
-  return { title: 'Хронология', lines };
+  // chronology: цель, темы, хайлайты — все без ограничений, влезет решают при отрисовке.
+  const topicItems = state.topics.map((topic) => ({
+    text: topic.title,
+    meta: fmtClock(topic.t),
+  }));
+  if (!topicItems.length) topicItems.push({ text: 'пока нет', meta: '' });
+  return {
+    sections: [
+      { title: 'Цель', items: [{ text: state.goal || 'не определена', meta: '' }] },
+      { title: 'Темы', items: topicItems },
+      highlightSection(state),
+    ],
+  };
 }
 
 // protocol.md: цель, задачи, хронология, журнал команд, сбои моделей. Только Markdown (FR-15).
@@ -144,6 +147,8 @@ function renderProtocol(state) {
     `# Протокол встречи ${state.room ?? '—'}`,
     '',
     `Дата: ${date} · Длительность: ${duration}`,
+    // Тихий режим (meeting.joined.silent): бот не показывал экран.
+    ...(state.silent ? ['', 'Режим: тихий (только слушал)', ''] : []),
     '',
     '## Цель встречи',
     '',
@@ -156,7 +161,10 @@ function renderProtocol(state) {
     lines.push('| Суть | Ответственный | Срок | Тип |', '| --- | --- | --- | --- |');
     for (const task of state.tasks.values()) {
       const kind = task.origin === 'manual' ? 'ручная' : 'авто';
-      lines.push(`| ${cell(upperFirst(task.text))} | ${cell(task.owner)} | ${cell(task.due)} | ${kind} |`);
+      // Срок — формулировка из разговора плюс точная дата в скобках, если она выводится.
+      const date = dueDate(state, task);
+      const due = date ? `${task.due} (${formatFull(date)})` : task.due;
+      lines.push(`| ${cell(upperFirst(task.text))} | ${cell(task.owner)} | ${cell(due)} | ${kind} |`);
     }
   } else {
     lines.push('Задач пока нет.');
@@ -200,7 +208,9 @@ function renderProtocol(state) {
       if (ev.type === 'show.started') {
         // Задержка показа — десятые доли секунды, через запятую.
         const lat = Number.isFinite(ev.latencyMs) ? ` (задержка ${(ev.latencyMs / 1000).toFixed(1).replace('.', ',')} с)` : '';
-        lines.push(`- ${time} — показано на экране${lat}`);
+        // Кадр Показа — relative-ссылка на PNG в каталоге встречи (протокол открывается офлайн).
+        const link = ev.file ? ` — [кадр](${ev.file})` : '';
+        lines.push(`- ${time} — показано на экране${lat}${link}`);
       } else if (ev.type === 'show.stopped') {
         lines.push(`- ${time} — Показ выключен`);
       } else if (ev.type === 'show.deferred') {

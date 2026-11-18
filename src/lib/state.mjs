@@ -35,6 +35,8 @@ export function reduce(events) {
     goalSource: null,
     // Название встречи в DION (из meeting.joined).
     title: null,
+    // Тихий режим встречи (из meeting.joined.silent): бот не показывал экран.
+    silent: false,
     // Темы обсуждения: {t, title}.
     topics: [],
     // Хайлайты: {t, text}.
@@ -49,6 +51,7 @@ export function reduce(events) {
         state.room = ev.room;
         state.guestName = ev.guestName;
         state.title = ev.title ?? null;
+        state.silent = ev.silent === true;
         state.joinedAt = ev.t;
         break;
 

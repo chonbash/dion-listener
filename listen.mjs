@@ -27,6 +27,9 @@ if (config.roomUrlError) {
   process.exit(2);
 }
 
+// Тихий режим: только слушает, на команды экраном не отвечает.
+if (config.SILENT) log('тихий режим: только слушаю, на команды экраном не отвечаю');
+
 // Продолжение прерванной встречи (AD-2) или новый каталог.
 const meetingDir = resolveMeetingDir(config);
 const resumed = meetingDir !== config.meetingDir;
@@ -63,9 +66,11 @@ const chronicler = createChronicler({
   log: (msg) => console.log(`[chronicler] ${msg}`),
 });
 // Активатор и разбор Команды (история 3.1, AD-6): command.recognized / command.rejected.
+// В тихом режиме команды Показа отклоняются: экран бот не показывает.
 createActivator({
   journal,
   log: (msg) => console.log(`[activator] ${msg}`),
+  silent: config.SILENT,
 });
 // Исполнитель команды «добавь задачу» (история 3.2): task.added {origin:'manual'}.
 const commands = createCommands({
@@ -224,6 +229,7 @@ if (!journal.events().some((e) => e.type === 'meeting.joined')) {
     room: config.room,
     guestName: config.GUEST_NAME,
     ...(title ? { title } : {}),
+    ...(config.SILENT ? { silent: true } : {}),
   });
 }
 if (title) log(`название встречи: ${title}`);
@@ -248,16 +254,19 @@ try {
 
   // Показ по Команде (Эпик 4, истории 4.1/4.2): canvas вместо экрана, демонстрация
   // содержимого по show_tasks / chronology. Не удалось установить — встреча продолжается без Показа.
-  try {
-    const show = await installShow(handle, (msg) => console.log(`[show] ${msg}`));
-    presenter = createPresenter({
-      journal,
-      log: (msg) => console.log(`[presenter] ${msg}`),
-      show,
-      buildShow,
-    });
-  } catch (err) {
-    log(`не удалось установить показ: ${err.message}`);
+  // В тихом режиме Показ не устанавливается вовсе: бот не включает демонстрацию и не трогает кнопки.
+  if (!config.SILENT) {
+    try {
+      const show = await installShow(handle, (msg) => console.log(`[show] ${msg}`), meetingDir);
+      presenter = createPresenter({
+        journal,
+        log: (msg) => console.log(`[presenter] ${msg}`),
+        show,
+        buildShow,
+      });
+    } catch (err) {
+      log(`не удалось установить показ: ${err.message}`);
+    }
   }
 
   // Индикатор говорящего DION (рамка green-frame): интервалы речи → speaker.active.

@@ -14,6 +14,13 @@ const SHOW_SECONDS = 30; // сколько секунд держать Пока�
 const DEFER_SECONDS = 60; // сколько секунд ждать освобождения экрана (FR-13)
 const DEFER_POLL_MS = 1000; // как часто проверять экран при ожидании
 
+// Имя файла кадра Показа: NN — порядковый номер Показа во встрече (по числу
+// show.started в журнале + 1), action — show_tasks или chronology.
+function snapshotName(journal, action) {
+  const n = journal.events().filter((e) => e.type === 'show.started').length + 1;
+  return `show-${String(n).padStart(2, '0')}-${action}.png`;
+}
+
 export function createPresenter({ journal, log, show, buildShow }) {
   let stopped = false; // выход: обработку и таймеры больше не заводим
   let queue = Promise.resolve(); // очередь: команды и остановки обрабатываются по одной
@@ -99,6 +106,14 @@ export function createPresenter({ journal, log, show, buildShow }) {
     }
   }
 
+  // Кадры Показа: сохранить текущий кадр canvas и вернуть поле file для show.started
+  // (сохранение до append — имя файла попадает в событие). Ошибка — лог и без file.
+  async function snapshotField(action) {
+    const file = await show.saveSnapshot(snapshotName(journal, action));
+    if (file) log(`кадр сохранён: ${file}`);
+    return file ? { file } : {};
+  }
+
   // Одна команда Показа: нарисовать содержимое и включить демонстрацию (или
   // перерисовать уже идущую).
   async function handleShow(ev) {
@@ -112,7 +127,8 @@ export function createPresenter({ journal, log, show, buildShow }) {
 
     // (b) наш Показ уже идёт — только перерисовка, без перезапуска демонстрации (FR-12)
     if (await show.isSharing()) {
-      journal.append('show.started', { action, phraseT, latencyMs: latencyFrom(phraseT) });
+      const snap = await snapshotField(action);
+      journal.append('show.started', { action, phraseT, latencyMs: latencyFrom(phraseT), ...snap });
       startShowTimer(); // перезапускаем таймер 30 с
       log(`Показ обновлён: ${action}`);
       return;
@@ -186,7 +202,8 @@ export function createPresenter({ journal, log, show, buildShow }) {
     const fresh = buildShow(reduce(journal.events()), action);
     await show.draw(fresh);
     if (await show.start()) {
-      journal.append('show.started', { action, phraseT, latencyMs: latencyFrom(phraseT) });
+      const snap = await snapshotField(action);
+      journal.append('show.started', { action, phraseT, latencyMs: latencyFrom(phraseT), ...snap });
       startShowTimer();
       log(`Показ включён: ${action}`);
     } else {
