@@ -43,6 +43,8 @@ export function createJournal(dir) {
   // Очередь рассылки: события, появившиеся из обработчиков, становятся после текущего.
   const queue = [];
   let delivering = false;
+  // Журнал запечатан (seal): после meeting.left поздние ответы моделей не пишутся.
+  let sealed = false;
 
   // Рассылка по одному событию за раз: на каждом шаге берём ближайшее из очереди и
   // вызываем подписчиков, записанных на момент шага, — добавленные во время рассылки
@@ -70,7 +72,13 @@ export function createJournal(dir) {
 
   const api = {
     // Дописать событие в журнал: синхронно в events.jsonl, затем рассылка по очереди.
+    // После seal() принимает только meeting.left; прочие события отбрасываются,
+    // чтобы протокол совпадал с журналом. Отброшенное событие — null.
     append(type, fields = {}) {
+      if (sealed && type !== 'meeting.left') {
+        console.log(`[journal] событие после завершения встречи отброшено: ${type}`);
+        return null;
+      }
       const event = makeEvent(type, fields);
       appendFileSync(file, JSON.stringify(event) + '\n');
       all.push(event);
@@ -89,6 +97,11 @@ export function createJournal(dir) {
     // Копия массива всех событий журнала.
     events() {
       return [...all];
+    },
+
+    // Запечатать журнал: append для всех типов, кроме meeting.left, больше не пишет.
+    seal() {
+      sealed = true;
     },
   };
 

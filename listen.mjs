@@ -75,7 +75,8 @@ const commands = createCommands({
 });
 
 // Единственный выход из встречи: meeting.left пишется один раз и только после meeting.joined,
-// уже после того, как распознаны последние фразы; финальные файлы перестраивает render
+// уже после того, как распознаны последние фразы; сразу после него журнал запечатывается,
+// чтобы поздние ответы моделей не попали в журнал. Финальные файлы перестраивает render
 // по событию meeting.left (или renderNow при входе без встречи).
 let left = false;
 function finish(reason) {
@@ -83,8 +84,10 @@ function finish(reason) {
   const joined = journal.events().some((e) => e.type === 'meeting.joined');
   if (joined) {
     journal.append('meeting.left', { reason });
+    journal.seal();
     left = true;
   } else {
+    journal.seal();
     render.renderNow();
   }
 }
@@ -133,7 +136,9 @@ async function flushChronicler() {
 // Единственный порядок выхода: сначала закрыться самим (stopping), затем отдать
 // незаконченную фразу и распознать очереди, закрыть открытые интервалы говорящего
 // и решить последние фразы, потом писать meeting.left и перестроить файлы.
+// Весь выход — не дольше SHUTDOWN_DEADLINE_MS: по дедлайне meeting.left пишется сразу.
 // Повторный вызов ждёт тот же промис.
+const SHUTDOWN_DEADLINE_MS = 20000;
 let handle = null;
 let seg = null; // создаётся после входа; отдаёт незаконченную фразу при выходе
 let flushSpeakers = null; // создаётся после входа; закрывает открытые интервалы green-frame
@@ -143,7 +148,14 @@ let shutdownPromise = null;
 function shutdown(reason) {
   if (!shutdownPromise) {
     stopping = true;
-    shutdownPromise = (async () => {
+    // Финализация после дедлайна или по завершении drain/flush: meeting.left, seal,
+    // перестройка файлов и выход из комнаты. finish идемпотентен — двойной вызов безопасен.
+    const finalize = async () => {
+      finish(reason);
+      render.renderNow();
+      if (handle) await leaveMeeting(handle);
+    };
+    const draining = (async () => {
       // Показ гасим первым и не дольше 6 с: он работает через браузер, который закроем в конце.
       if (presenter) {
         await Promise.race([
@@ -158,10 +170,17 @@ function shutdown(reason) {
       await drainCommands();
       await flushExtractor();
       await flushChronicler();
-      finish(reason);
-      render.renderNow();
-      if (handle) await leaveMeeting(handle);
     })();
+    const deadline = new Promise((resolve) =>
+      setTimeout(() => {
+        log(`выход превысил ${SHUTDOWN_DEADLINE_MS / 1000} с — финализирую по дедлайну`);
+        resolve();
+      }, SHUTDOWN_DEADLINE_MS),
+    );
+    shutdownPromise = Promise.race([
+      draining.then(finalize, finalize),
+      deadline.then(finalize),
+    ]);
   }
   return shutdownPromise;
 }

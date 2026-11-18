@@ -28,18 +28,9 @@ export function createActivator({ journal, log }) {
   }
 
   journal.subscribe('phrase.recognized', (ev) => {
-    // Ожидание ещё висит, а дедлайн уже прошёл (таймер не успел сработать) —
-    // Активатор без действия (FR-11).
-    if (pending && Date.now() > pending.until) {
-      journal.append('command.rejected', {
-        text: pending.text,
-        reason: 'после Активатора нет действия',
-        phraseT: pending.phraseT,
-      });
-      log(`команда отклонена: после Активатора нет действия — «${pending.text}»`);
-      clearPending();
-    }
-
+    // Истечение ожидания проверяет только таймер: ASR отдаёт фразу через 1–3 с
+    // после её конца, и проверка по настенным часам отбрасывала бы действие,
+    // начавшееся вовремя. Фраза принята как действие, если её start ≤ pending.until.
     const found = findActivator(ev.text);
 
     // Активатора нет: если ждём действие и эта фраза началась не позже дедлайна,
@@ -84,10 +75,11 @@ export function createActivator({ journal, log }) {
     }
 
     // Активатор есть: действие в этой же фразе.
+    // Новая команда с Активатором отменяет прежнее ожидание (без записи отказа).
+    clearPending();
     const result = parseAction(found.rest);
     if (result.action === 'empty') {
-      // Новое ожидание: прежнее (если было) считается погасшим.
-      clearPending();
+      // Новое ожидание.
       pending = { text: ev.text, phraseT: ev.t, until: (ev.end ?? ev.t) + ACTION_WAIT_MS };
       log(`активатор без действия, жду до ${new Date(pending.until).toISOString()}`);
       // Таймер просрочки: чуть позже дедлайна; если к срабатыванию ожидание всё

@@ -54,6 +54,9 @@ export function findActivator(text) {
   return null;
 }
 
+// Слова-паразиты, которые пропускаются в начале части фразы после Активатора.
+const FILLERS = new Set(['пожалуйста', 'а', 'ну', 'ка']);
+
 // Действие по нормализованной части фразы после Активатора:
 // show_tasks | add_task | chronology | empty (пусто) | null (не распознано).
 // Для add_task text — исходная (не нормализованная) часть после слова «задачу/задача…».
@@ -61,24 +64,43 @@ export function parseAction(rest) {
   const norm = normalize(rest);
   if (!norm) return { action: 'empty' };
   const words = norm.split(' ');
-  if (words.some((w) => w.startsWith('хронолог'))) return { action: 'chronology' };
+  // Пропускаем слова-паразиты в начале: «пожалуйста покажи задачи», «а покажи ка задачи».
+  let start = 0;
+  while (start < words.length && FILLERS.has(words[start])) start += 1;
+  if (start === words.length) return { action: 'empty' };
+  const head = words.slice(start);
+  if (head.some((w) => w.startsWith('хронолог'))) return { action: 'chronology' };
   if (
-    words.some((w) => w.includes('задач')) &&
-    (words[0].startsWith('покаж') || words[0].startsWith('показ') || norm.startsWith('задач'))
+    head.some((w) => w.includes('задач')) &&
+    (head[0].startsWith('покаж') || head[0].startsWith('показ') || head[0].startsWith('задач'))
   ) {
     return { action: 'show_tasks' };
   }
-  if (words[0].startsWith('добав') && words.length > 1 && words[1].startsWith('задач')) {
+  // add_task: первое слово на «добав», а слово на «задач» — в следующих трёх
+  // (допускаются «новую», «ещё одну», «одну» между ними).
+  if (
+    head[0].startsWith('добав') &&
+    head.length > 1 &&
+    head.slice(1, 4).some((w) => w.startsWith('задач'))
+  ) {
     return { action: 'add_task' };
   }
   return { action: null };
 }
 
-// Текст задачи из исходной фразы: остаток после первого вхождения «задача/задачу/…»
-// (Активатор в начале фразы пропускается), с обрезкой ведущих «:.,- » и пробелов.
+// Текст задачи из исходной фразы: остаток после первого вхождения «задача/задачу/…»,
+// начинающегося после Активатора (Активатор и слова-паразиты в начале пропускаются),
+// с обрезкой ведущих «:.,- » и пробелов.
 export function parseAddTaskText(originalText) {
   const raw = String(originalText ?? '');
+  // Активатор в начале фразы пропускается: слово «задач…» внутри Активатора не начало задачи.
+  const found = findActivator(raw);
+  // Окно Активатора может быть длиннее 4 слов (например, «эй ты лубезный друг»):
+  // ищем первое вхождение последнего слова окна — поиск начинается сразу после него.
+  const lastActivatorWord = ACTIVATOR[ACTIVATOR_LEN - 1];
+  const searchFrom = found ? raw.toLowerCase().lastIndexOf(lastActivatorWord) : 0;
   const re = /задач[ауи]?/gi;
+  re.lastIndex = Math.max(0, searchFrom);
   let match;
   while ((match = re.exec(raw))) {
     const tail = raw.slice(match.index + match[0].length).replace(/^[:.,\-\s]+/, '');

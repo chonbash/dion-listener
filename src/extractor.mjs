@@ -3,7 +3,7 @@
 // уточнения — task.updated с тем же id. Знает только про src/lib (AD-3).
 // Запуски строго по одному; ошибка extractTasks — model.error {role:'llm'} без повтора (AD-9).
 import { extractTasks } from './lib/tasks.mjs';
-import { reduce } from './lib/state.mjs';
+import { reduce, nextTaskId } from './lib/state.mjs';
 
 // Запуск по паузе: через 20 с после последней новой фразы (таймер перезапускается на каждой фразе).
 const QUIET_MS = 20000;
@@ -92,16 +92,11 @@ export function createExtractor({ config, journal, log }) {
         return;
       }
 
-      // id новых задач: 'T' + (число задач в состоянии + порядковый номер в ответе),
-      // с проверкой уникальности против журнала (AD-11: id не повторяются).
-      const usedIds = new Set(state.tasks.keys());
+      // id новых задач — по текущему журналу (nextTaskId), синхронно перед каждой
+      // записью: за 20 с ожидания llm состояние могло измениться (AD-11: id не повторяются).
       let addedCount = 0;
       for (const task of result.added) {
-        let n = usedIds.size + addedCount + 1;
-        while (usedIds.has(`T${n}`)) n += 1;
-        const id = `T${n}`;
-        usedIds.add(id);
-        addedCount += 1;
+        const id = nextTaskId(journal.events());
         journal.append('task.extracted', {
           id,
           text: task.text,
@@ -109,6 +104,7 @@ export function createExtractor({ config, journal, log }) {
           due: task.due,
           origin: 'auto',
         });
+        addedCount += 1;
       }
 
       // Уточнения — только если значение отличается от текущего; пустые не пишем.

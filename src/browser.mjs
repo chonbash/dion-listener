@@ -281,9 +281,12 @@ export async function startParticipantWatch(handle, onCount, log = () => {}) {
 
 // Название встречи в DION: только текст рядом с логотипом в шапке — элемент
 // data-testid="action-copy-link" или его соседи (родитель/соседние элементы).
+// Тексты берёт по одному с отдельных элементов: innerText родителя целиком — это каша
+// из заголовка, кода комнаты и подсказок, и в неё легко попасть.
 // document.title не берём: DION отдаёт там общее «Conference», и оно ложно становится
-// целью встречи. Пустой результат, равный коду комнаты (это просто код комнаты) или
-// общее слово («Conference», «DION», «Видеоконференция», «Встреча») — null; любая ошибка — null.
+// целью встречи. Пустой результат, равный коду комнаты (это просто код комнаты),
+// содержащий «скопир»/«ссылк» (подсказки копирования ссылки) или общее слово
+// («Conference», «DION», «Видеоконференция», «Встреча») — null; любая ошибка — null.
 export async function getMeetingTitle(handle, room) {
   try {
     const title = await handle.page.evaluate((roomCode) => {
@@ -291,21 +294,20 @@ export async function getMeetingTitle(handle, room) {
       const generic = /^(conference|dion|видеоконференция|встреча)$/i;
       const link = document.querySelector('[data-testid="action-copy-link"]');
       if (link) {
-        // Название — текст родителя кнопки (заголовок рядом с логотипом) или её самого;
-        // если там одно только название — берём его, иначе соседей родителя.
+        // Название — текст самого элемента или одного из соседей/родителя; целиком
+        // innerText родителя не берём — в него попадают чужие тексты.
         const parts = [];
         const parent = link.parentElement;
-        if (parent) parts.push(norm(parent.innerText));
-        if (link.parentElement) {
-          for (const el of link.parentElement.children) {
-            if (el !== link) parts.push(norm(el.innerText));
-          }
+        if (parent) {
+          for (const el of parent.children) parts.push(norm(el.innerText));
+          parts.push(norm(parent.innerText));
         }
         parts.push(norm(link.innerText));
         for (const text of parts) {
           if (!text) continue;
           const lower = text.toLowerCase();
           if (lower === String(roomCode || '').toLowerCase()) continue;
+          if (lower.includes('скопир') || lower.includes('ссылк')) continue;
           if (generic.test(lower)) continue;
           return text;
         }
@@ -348,10 +350,12 @@ export async function unmuteMicrophone(handle, log) {
 // включает демонстрацию этого canvas.
 // Во время нашей демонстрации id кнопки меняется на btn-screensharing-on (нажатие останавливает);
 // когда экран показывает другой участник — btn-screensharing-disabled, начинать показ нельзя.
+// Все клики кнопок — с timeout 3000 мс: зависший элемент не держит очередь Показа.
 // Возвращает { draw(content), start(), stop(), isSharing(), isOtherSharing() };
 // content — {title, lines} из buildShow (src/render.mjs). Ошибки Playwright — лог и false.
 export async function installShow(handle, log = () => {}) {
   const { page } = handle;
+  const CLICK_TIMEOUT = 3000; // мс, таймаут кликов по кнопкам демонстрации
 
   await page.evaluate(() => {
     if (window.__showCanvas) return; // уже установлено
@@ -443,7 +447,7 @@ export async function installShow(handle, log = () => {}) {
       try {
         if (await visible('btn-screensharing-on')) return true;
         if (!(await visible('btn-screensharing-off'))) return false;
-        await page.locator('#btn-screensharing-off').first().click().catch((e) => log(`show.start: клик не удался: ${e.message}`));
+        await page.locator('#btn-screensharing-off').first().click({ timeout: CLICK_TIMEOUT }).catch((e) => log(`show.start: клик не удался: ${e.message}`));
         await page.locator('#btn-screensharing-on').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
         const ok = await visible('btn-screensharing-on');
         log(ok ? 'Показ включён' : 'Показ не включился: #btn-screensharing-on не появилась');
@@ -458,7 +462,7 @@ export async function installShow(handle, log = () => {}) {
     async stop() {
       try {
         if (!(await visible('btn-screensharing-on'))) return false;
-        await page.locator('#btn-screensharing-on').first().click().catch((e) => log(`show.stop: клик не удался: ${e.message}`));
+        await page.locator('#btn-screensharing-on').first().click({ timeout: CLICK_TIMEOUT }).catch((e) => log(`show.stop: клик не удался: ${e.message}`));
         await page.locator('#btn-screensharing-off').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
         const ok = !(await visible('btn-screensharing-on'));
         log(ok ? 'Показ выключен' : 'Показ не выключился: #btn-screensharing-on не исчезла');
@@ -547,7 +551,9 @@ export async function startAudioCapture(handle, onPcm) {
 
     const ctx = new AudioContext({ sampleRate: 16000 });
     // Часы чанков — часы страницы: base = wall-clock страницы в момент старта контекста.
-    const base = Date.now() - ctx.currentTime * 1000;
+    // После сна хоста или скачка часов часы AudioContext расходятся с системными навсегда,
+    // поэтому base перепривязывается при расхождении больше 2 с (см. onmessage).
+    let base = Date.now() - ctx.currentTime * 1000;
     const url = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
     await ctx.audioWorklet.addModule(url);
     URL.revokeObjectURL(url);
@@ -559,6 +565,10 @@ export async function startAudioCapture(handle, onPcm) {
     const mute = ctx.createGain();
     mute.gain.value = 0;
     worklet.connect(mute).connect(ctx.destination);
+    // Перепривязка часов: расхождение больше 2 с (сон хоста, скачок системных часов)
+    // исправляется на чанке; лог — один раз за эпизод расхождения.
+    const CLOCK_DRIFT_MS = 2000;
+    let driftLogged = false;
     worklet.port.onmessage = (ev) => {
       const f32 = ev.data;
       const i16 = new Int16Array(f32.length);
@@ -566,8 +576,19 @@ export async function startAudioCapture(handle, onPcm) {
         const v = Math.max(-1, Math.min(1, f32[i]));
         i16[i] = v < 0 ? v * 32768 : v * 32767;
       }
-      const tEnd = Math.round(base + ctx.currentTime * 1000);
-      window.__dionPcm(btoa(String.fromCharCode(...new Uint8Array(i16.buffer))), tEnd);
+      let tEnd = base + ctx.currentTime * 1000;
+      const drift = tEnd - Date.now();
+      if (Math.abs(drift) > CLOCK_DRIFT_MS) {
+        base = Date.now() - ctx.currentTime * 1000;
+        tEnd = base + ctx.currentTime * 1000;
+        if (!driftLogged) {
+          console.log(`[audio] часы звука перепривязаны, расхождение ${Math.round(drift)} мс`);
+          driftLogged = true;
+        }
+      } else {
+        driftLogged = false; // расхождение ушло — следующая перепривязка снова сообщается
+      }
+      window.__dionPcm(btoa(String.fromCharCode(...new Uint8Array(i16.buffer))), Math.round(tEnd));
     };
     source.connect(worklet);
     await ctx.resume();

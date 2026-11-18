@@ -97,30 +97,37 @@ export function buildShow(state, action) {
     if (!tasks.length) return { title: 'Задачи встречи', lines: ['Задач пока нет'] };
     const shown = tasks.slice(0, MAX_TASKS);
     const lines = shown.map((task, i) => {
-      const manual = task.origin === 'manual' ? ' (ручная)' : '';
-      return `${i + 1}. ${clip(upperFirst(task.text), 60)} — ${task.owner} — ${task.due}${manual}`;
+      // Тип задачи (FR-8): из разговора или добавленная Командой.
+      const kind = task.origin === 'manual' ? ' (ручная)' : ' (авто)';
+      return `${i + 1}. ${clip(upperFirst(task.text), 60)} — ${task.owner} — ${task.due}${kind}`;
     });
     if (tasks.length > MAX_TASKS) lines.push(`…и ещё ${tasks.length - MAX_TASKS}`);
     return { title: 'Задачи встречи', lines };
   }
 
-  // chronology: цель, темы, хайлайты. Всего не больше 14 строк — лишние обрезаются с «…».
-  const MAX_LINES = 14;
+  // chronology: цель, темы, хайлайты. Показываем только последние, иначе старые хайлайты
+  // вытесняют новые из кадра: не больше 6 тем и 5 хайлайтов, свернутые — одной строкой.
+  const MAX_TOPICS = 6;
+  const MAX_HIGHLIGHTS = 5;
   const lines = [`Цель: ${state.goal || 'не определена'}`, '', 'Темы:'];
   if (state.topics.length) {
-    for (const topic of state.topics) lines.push(`  ${fmtClock(topic.t)} — ${clip(topic.title, 45)}`);
+    const hiddenTopics = state.topics.length - MAX_TOPICS;
+    if (hiddenTopics > 0) lines.push(`  …ещё ${hiddenTopics} раньше`);
+    for (const topic of state.topics.slice(-MAX_TOPICS)) {
+      lines.push(`  ${fmtClock(topic.t)} — ${clip(topic.title, 45)}`);
+    }
   } else {
     lines.push('  пока нет');
   }
   lines.push('', 'Хайлайты:');
   if (state.highlights.length) {
-    for (const h of state.highlights) lines.push(`  • ${clip(h.text, 55)}`);
+    const hiddenHighlights = state.highlights.length - MAX_HIGHLIGHTS;
+    if (hiddenHighlights > 0) lines.push(`  …ещё ${hiddenHighlights} раньше`);
+    for (const h of state.highlights.slice(-MAX_HIGHLIGHTS)) {
+      lines.push(`  • ${clip(h.text, 55)}`);
+    }
   } else {
     lines.push('  пока нет');
-  }
-  if (lines.length > MAX_LINES) {
-    lines.length = MAX_LINES;
-    lines[MAX_LINES - 1] = '…';
   }
   return { title: 'Хронология', lines };
 }

@@ -168,12 +168,13 @@ const MANUAL_TASK_SCHEMA = {
 };
 
 // Текст команды «добавь задачу …» → { text, owner, due }; пустые поля → «не указан».
+// priority 'high': путь Команды (NFR-2) обходит очередью обычные фоновые вызовы llm.
 // Ошибки llm не глотает — превращает в model.error вызывающий (src/commands.mjs, AD-9).
 export async function parseManualTask(config, text) {
   const result = await chatJson(config, [
     { role: 'system', content: MANUAL_TASK_PROMPT },
     { role: 'user', content: text },
-  ], MANUAL_TASK_SCHEMA);
+  ], MANUAL_TASK_SCHEMA, { priority: 'high' });
 
   const norm = (v) => (typeof v === 'string' && v.trim() ? v.trim() : 'не указан');
   return {

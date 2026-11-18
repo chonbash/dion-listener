@@ -28,6 +28,11 @@ export function createTranscriber({ config, journal, log }) {
     // Пусто или одна пунктуация/пробелы — фразу не пишем.
     if (!trimmed || !/[\p{L}\p{N}]/u.test(trimmed)) return;
     const ev = journal.append('phrase.recognized', { start, end, text: trimmed });
+    // Журнал запечатан (встреча завершена) — событие отброшено, фраза не в протоколе.
+    if (!ev) {
+      log(`фраза отброшена: встреча завершена: ${trimmed.slice(0, 60)}`);
+      return;
+    }
     // Задержка от конца фразы до распознавания: t события − end.
     log(`+${ev.t - end} мс: ${trimmed.slice(0, 60)}`);
   }

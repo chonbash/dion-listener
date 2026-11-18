@@ -1,8 +1,9 @@
 // Хроникёр (src/chronicler.mjs): цель встречи и хронология — темы и хайлайты (история 2.3, AD-5).
 // Подписан на phrase.recognized; пишет goal.set {goal, source}, topic.started {title}
 // и highlight.added {text}. Знает только про src/lib (AD-3).
-// Цель (FR-10), пока в состоянии её нет: первые 3 мин от joinedAt — каждые 2 новые фразы
-// ищем явно прозвучавшую цель (source 'start'); как только прошло ≥ 3 мин без цели —
+// Цель (FR-10), пока в состоянии её нет: первые 3 мин от joinedAt — при каждой новой фразе
+// (не чаще раза в 2 новые) ищем явно прозвучавшую цель только по фразам этих 3 мин
+// (source 'start'); как только прошло ≥ 3 мин без цели —
 // название встречи из meeting.joined (source 'title', без llm, один раз); иначе с 10 мин
 // — вывод из последних 40 фраз (source 'inferred', одна попытка, при null повтор не раньше
 // чем через 5 мин). Хронология: каждые 6 новых фраз или пауза 30 с после последней новой.
@@ -11,7 +12,8 @@
 import { detectGoal, inferGoal, updateChronicle } from './lib/chronicle.mjs';
 import { reduce } from './lib/state.mjs';
 
-// Фаза 1 цели: пока с joinedAt прошло < 3 мин, каждые 2 новые фразы ищем прозвучавшую цель.
+// Фаза 1 цели: пока с joinedAt прошло < 3 мин, ищем прозвучавшую цель по фразам этих 3 мин,
+// когда с прошлого вызова detectGoal накопилось хотя бы столько новых фраз.
 const GOAL_EVERY_PHASE1 = 2;
 // Порог «первые 3 минуты» от joinedAt.
 const GOAL_PHASE1_MS = 180000;
@@ -44,6 +46,7 @@ export function createChronicler({ config, journal, log }) {
   let pendingAgain = false; // во время запуска пришли новые фразы — нужен ещё один запуск
   let titleTried = false; // название встречи уже пробовали взять как цель (без llm, один раз)
   let detectTried = false; // detectGoal уже вызывали (ищет цель только в начале встречи)
+  let newSinceDetect = 0; // новые фразы с прошлого вызова detectGoal (копится между запусками)
   let inferTried = false; // inferGoal уже вызывали (llm-вывод — одна попытка)
   let inferRetryAt = 0; // не раньше этого времени повторить inferGoal после null
   let goalWatch = false; // за целью следим (в состоянии ещё нет goal.set)
@@ -53,8 +56,9 @@ export function createChronicler({ config, journal, log }) {
   const restored = reduce(journal.events());
   goalWatch = !restored.goal;
   // Источники, уже испробованные до перезапуска, повторно не зовём (AD-9 — без повторов).
+  // detectGoal от ошибок не отключаем: model.error пишут и другие модули, а поиск цели
+  // по первым 3 минутам должен иметь шанс и после перезапуска.
   for (const ev of journal.events()) {
-    if (ev.type === 'model.error' && ev.role === 'llm') detectTried = true;
     if (ev.type === 'goal.set' && ev.source === 'title') titleTried = true;
     if (ev.type === 'goal.set' && ev.source === 'inferred') inferTried = true;
   }
@@ -62,6 +66,7 @@ export function createChronicler({ config, journal, log }) {
 
   journal.subscribe('phrase.recognized', () => {
     seenCount += 1;
+    newSinceDetect += 1;
     if (running) {
       // Запуск идёт — отметим «нужен ещё один запуск», выполним после текущего.
       pendingAgain = true;
@@ -121,16 +126,25 @@ export function createChronicler({ config, journal, log }) {
     }
   }
 
-  // Цель по порядку источников (FR-10): < 3 мин — каждые 2 новые фразы ищем прозвучавшую
-  // цель; ≥ 3 мин — название встречи (без llm); иначе ≥ 10 мин — вывод из разговора.
+  // Фразы первых 3 минут встречи (start ≤ joinedAt + 3 мин): только по ним ищут
+  // прозвучавшую цель (detectGoal), а не по всей встрече.
+  function firstPhasePhrases(state) {
+    const cutoff = state.joinedAt + GOAL_PHASE1_MS;
+    return state.phrases.filter((p) => p.start <= cutoff);
+  }
+
+  // Цель по порядку источников (FR-10): < 3 мин — ищем прозвучавшую цель, когда с прошлого
+  // вызова detectGoal появилась хотя бы одна новая фраза; ≥ 3 мин — название встречи (без llm);
+  // иначе ≥ 10 мин — вывод из разговора.
   // Возвращает true, если цель записана. Ошибки бросает наверх — run ловит их в model.error.
-  async function tryGoalSources(state, newCount) {
+  async function tryGoalSources(state) {
     const elapsed = Date.now() - state.joinedAt;
     if (elapsed < GOAL_PHASE1_MS) {
-      // Каждые 2 новые фразы — detectGoal по всем фразам с начала встречи.
-      if (newCount < GOAL_EVERY_PHASE1) return false;
-      detectTried = true;
-      const goal = await detectGoal(config, state.phrases.map(toPhraseInput));
+      // detectGoal — не чаще чем раз в GOAL_EVERY_PHASE1 новых фраз, но счётчик копится
+      // между запусками: при редкой речи цель ищется и по одной новой фразе.
+      if (newSinceDetect < GOAL_EVERY_PHASE1) return false;
+      newSinceDetect = 0;
+      const goal = await detectGoal(config, firstPhasePhrases(state).map(toPhraseInput));
       if (goal) {
         journal.append('goal.set', { goal, source: 'start' });
         log(`цель из начала встречи: ${goal}`);
@@ -209,7 +223,7 @@ export function createChronicler({ config, journal, log }) {
       if (goalWatch && state.joinedAt !== null && state.phrases.length) {
         try {
           if (atExit) await finishGoal();
-          else await tryGoalSources(state, newCount);
+          else await tryGoalSources(state);
         } catch (err) {
           journal.append('model.error', { role: 'llm', message: err.message });
         }
@@ -267,7 +281,7 @@ export function createChronicler({ config, journal, log }) {
       const state = reduce(journal.events());
       if (!detectTried) {
         detectTried = true;
-        const goal = await detectGoal(config, state.phrases.map(toPhraseInput));
+        const goal = await detectGoal(config, firstPhasePhrases(state).map(toPhraseInput));
         if (goal) {
           journal.append('goal.set', { goal, source: 'start' });
           log(`цель из начала встречи: ${goal}`);

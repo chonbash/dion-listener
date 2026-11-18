@@ -1,5 +1,22 @@
 // Единственная свёртка журнала (AD-11): состояние встречи строится только из событий (AD-2).
 // Чистая функция: без ввода-вывода и без импорта других модулей.
+
+// Следующий id задачи: 'T' + (максимальный номер среди id вида T<число> в событиях
+// task.extracted/task.added) + 1. Вызывать синхронно непосредственно перед journal.append,
+// чтобы id не зависел от старого снимка состояния (AD-11: id не повторяются).
+export function nextTaskId(events) {
+  let max = 0;
+  for (const ev of events) {
+    if (ev.type !== 'task.extracted' && ev.type !== 'task.added') continue;
+    const m = /^T(\d+)$/.exec(String(ev.id ?? ''));
+    if (m) {
+      const n = Number(m[1]);
+      if (n > max) max = n;
+    }
+  }
+  return `T${max + 1}`;
+}
+
 export function reduce(events) {
   const state = {
     room: null,
