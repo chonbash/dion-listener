@@ -4,6 +4,8 @@
 // фраза принята как действие, если началась не позже дедлайна (её start ≤ pending.until).
 // Просрочка — command.rejected по таймеру; действие не распознано — тоже
 // command.rejected {text, reason, phraseT} (FR-11), на экран ничего.
+// silent (тихий режим): команды Показа (show_tasks, chronology) отклоняются сразу —
+// экран бот не показывает; «добавь задачу» работает как обычно.
 import { findActivator, parseAction, parseAddTaskText, normalize } from './lib/command.mjs';
 
 // Сколько ждать действие после фразы «только Активатор» (от конца её звука).
@@ -12,11 +14,28 @@ const ACTION_WAIT_MS = 6000;
 // опоздавшая, но начавшаяся вовремя фраза.
 const TIMER_GRACE_MS = 2500;
 
-export function createActivator({ journal, log }) {
+export function createActivator({ journal, log, silent = false }) {
   // Ожидание действия после Активатора: { text, phraseT, until } (until — epoch ms дедлайна).
   let pending = null;
   // Таймер просрочки ожидания: отменяется, когда ожидание разрешилось.
   let pendingTimer = null;
+
+  // Признать действие: show_tasks/chronology — команда Показа (в тихом режиме — отказ),
+  // add_task — ручная задача (экрана не требует, работает всегда).
+  function acceptAction(action, text, phraseT) {
+    if (action === 'chronology' || action === 'show_tasks') {
+      if (silent) {
+        journal.append('command.rejected', { text, reason: 'тихий режим', phraseT });
+        log(`команда отклонена: тихий режим — «${text}»`);
+      } else {
+        journal.append('command.recognized', { action, text, phraseT });
+        log(`команда: ${action} — «${text}»`);
+      }
+    } else if (action === 'add_task') {
+      journal.append('command.recognized', { action: 'add_task', text, phraseT });
+      log(`команда: add_task — «${text}»`);
+    }
+  }
 
   // Погасить ожидание: отменить таймер и очистить pending.
   function clearPending() {
@@ -49,17 +68,9 @@ export function createActivator({ journal, log }) {
           return;
         }
         const result = parseAction(normalize(ev.text));
-        if (result.action === 'chronology' || result.action === 'show_tasks') {
-          journal.append('command.recognized', {
-            action: result.action,
-            text: ev.text,
-            phraseT: ev.t,
-          });
-          log(`команда: ${result.action} — «${ev.text}»`);
-        } else if (result.action === 'add_task') {
-          const text = parseAddTaskText(ev.text);
-          journal.append('command.recognized', { action: 'add_task', text, phraseT: ev.t });
-          log(`команда: add_task — «${text}»`);
+        if (result.action === 'chronology' || result.action === 'show_tasks' || result.action === 'add_task') {
+          const text = result.action === 'add_task' ? parseAddTaskText(ev.text) : ev.text;
+          acceptAction(result.action, text, ev.t);
         } else {
           // Слово «задач…» без действия — Активатор так и остался без действия.
           journal.append('command.rejected', {
@@ -107,7 +118,6 @@ export function createActivator({ journal, log }) {
       return;
     }
     const text = result.action === 'add_task' ? parseAddTaskText(ev.text) : ev.text;
-    journal.append('command.recognized', { action: result.action, text, phraseT: ev.t });
-    log(`команда: ${result.action} — «${ev.text}»`);
+    acceptAction(result.action, text, ev.t);
   });
 }

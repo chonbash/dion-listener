@@ -2,7 +2,7 @@
 // Новый тип добавляется сюда, прежде чем его начнут использовать.
 // Соглашение: тип — прошедшее время «домен.факт»; каждое событие несёт t — epoch ms по часам Node.
 export const EVENTS = {
-  'meeting.joined': { description: 'гость вошёл в комнату', fields: { room: 'комната', guestName: 'имя гостя', title: 'название встречи в DION (необязательно)' } },
+  'meeting.joined': { description: 'гость вошёл в комнату', fields: { room: 'комната', guestName: 'имя гостя', title: 'название встречи в DION (необязательно)', silent: 'true в тихом режиме — без демонстрации экрана (необязательно, отсутствует в обычном режиме)' } },
   'meeting.left': { description: 'гость покинул встречу', fields: { reason: 'причина: timeout | signal | …' } },
   'phrase.recognized': { description: 'фраза распознана asr', fields: { start: 'начало звука (epoch ms)', end: 'конец звука (epoch ms); по start и end говорящий сопоставляется с индикатором', text: 'текст фразы' } },
   'speaker.active': { description: 'участник говорил: интервал, пока в его плитке горела рамка говорящего green-frame (конец — по времени Node)', fields: { name: 'имя из индикатора', start: 'начало (epoch ms)', end: 'конец (epoch ms)' } },
@@ -15,7 +15,7 @@ export const EVENTS = {
   'highlight.added': { description: 'хайлайт: заметное решение, договорённость или вывод', fields: { text: 'формулировка хайлайта' } },
   'command.recognized': { description: 'команда распознана активатором', fields: { action: 'show_tasks | add_task | chronology', text: 'текст команды', phraseT: 't события phrase.recognized' } },
   'command.rejected': { description: 'команда не понята', fields: { text: 'текст команды', reason: 'причина отказа', phraseT: 't события phrase.recognized (необязательно)' } },
-  'show.started': { description: 'Показ включён или его содержимое заменено', fields: { action: 'show_tasks | chronology', phraseT: 't события phrase.recognized', latencyMs: 'задержка от команды до показа, мс (необязательно)' } },
+  'show.started': { description: 'Показ включён или его содержимое заменено', fields: { action: 'show_tasks | chronology', phraseT: 't события phrase.recognized', latencyMs: 'задержка от команды до показа, мс (необязательно)', file: 'имя файла кадра в каталоге встречи (необязательно)' } },
   'show.stopped': { description: 'Показ выключен', fields: { reason: 'причина: command | …' } },
   'show.deferred': { description: 'экран занят другим участником, ответ ждёт', fields: { action: 'show_tasks | chronology', phraseT: 't события phrase.recognized' } },
   'model.error': { description: 'сбой вызова модели (AD-9)', fields: { role: 'llm | asr', message: 'текст ошибки' } },

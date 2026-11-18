@@ -1,7 +1,7 @@
 // Браузер (src/browser.mjs): вход гостем в DION, скриншоты шагов, выход.
 // Звук встречи на диск не пишется (AD-7, FR-15): ни webm, ни levels.json.
 // Подмена userAgent обязательна: DION отклоняет HeadlessChrome как неподдерживаемый браузер.
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { chromium } from 'playwright';
 
 // Ошибка неудачного входа (нет входящего аудио) — listen.mjs даёт код выхода 2.
@@ -33,73 +33,105 @@ export async function joinMeeting(config, log, opts = {}) {
     log(`скриншот ${file}`);
   }
 
-  const browser = await chromium.launch({
-    headless: true,
-    args: [
-      '--use-fake-ui-for-media-stream',
-      '--use-fake-device-for-media-stream',
-      `--use-file-for-fake-audio-capture=${fakeAudioPath}`,
-      '--autoplay-policy=no-user-gesture-required',
-    ],
-  });
-  const context = await browser.newContext({
-    locale: 'ru-RU',
-    // dion отказывает «HeadlessChrome» как неподдерживаемому браузеру — не удалять!
-    userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    viewport: { width: 1440, height: 900 },
-    permissions: ['microphone', 'camera'],
-  });
-  const page = await context.newPage();
-  page.on('console', (m) => { if (/error/i.test(m.type())) log(`[page] ${m.text().slice(0, 200)}`); });
+  // Одна попытка входа с нуля: новый браузер, goto, цикл попыток входа.
+  // Кидает JoinFailed (не вошли) или любую другую ошибку (упала страница/браузер).
+  // last — ссылка на {browser, page} текущей попытки: наружу они не возвращаются,
+  // но по ним закрывается браузер и снимается скриншот после падения.
+  let last;
+  async function attemptJoin() {
+    const browser = await chromium.launch({
+      headless: true,
+      args: [
+        '--use-fake-ui-for-media-stream',
+        '--use-fake-device-for-media-stream',
+        `--use-file-for-fake-audio-capture=${fakeAudioPath}`,
+        '--autoplay-policy=no-user-gesture-required',
+      ],
+    });
+    last = { browser, page: null };
+    const context = await browser.newContext({
+      locale: 'ru-RU',
+      // dion отказывает «HeadlessChrome» как неподдерживаемому браузеру — не удалять!
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      viewport: { width: 1440, height: 900 },
+      permissions: ['microphone', 'camera'],
+    });
+    const page = await context.newPage();
+    last.page = page;
+    page.on('console', (m) => { if (/error/i.test(m.type())) log(`[page] ${m.text().slice(0, 200)}`); });
 
-  try {
-    await page.goto(config.ROOM_URL, { waitUntil: 'domcontentloaded' });
-  } catch (err) {
-    await shot(page, 'goto-failed');
-    await browser.close();
-    throw new JoinFailed(`переход по ссылке не удался: ${err.message}`);
-  }
-  await page.waitForTimeout(5000);
-  await shot(page, 'opened');
-
-  // Гостевой вход: заполняем видимые текстовые поля именем и жмём кнопку входа.
-  for (let attempt = 0; attempt < 6; attempt++) {
-    // Контекст страницы мог смениться при переходе DION — evaluate тогда кидает;
-    // считаем «не вошли» и продолжаем попытки.
-    let joined = false;
     try {
-      joined = await page.evaluate(() =>
-        [...document.querySelectorAll('audio')].some((a) => a.srcObject && a.srcObject.getAudioTracks().length));
-    } catch {
-      joined = false;
-    }
-    if (joined) break;
-    const inputs = page.locator('input[type="text"]:visible, input:not([type]):visible');
-    for (let i = 0; i < await inputs.count(); i++) {
-      const el = inputs.nth(i);
-      if (!(await el.inputValue())) await el.fill(config.GUEST_NAME).catch(() => {});
-    }
-    const btn = page.getByRole('button', { name: /войти|присоединиться|продолжить|как гость|гост/i }).first();
-    if (await btn.count()) {
-      log(`нажимаю: ${(await btn.innerText().catch(() => '?')).trim()}`);
-      await btn.click().catch((e) => log(`клик не удался ${e.message}`));
-    } else {
-      log('кнопка входа не найдена');
+      await page.goto(config.ROOM_URL, { waitUntil: 'domcontentloaded' });
+    } catch (err) {
+      await shot(page, 'goto-failed');
+      await browser.close();
+      throw new JoinFailed(`переход по ссылке не удался: ${err.message}`);
     }
     await page.waitForTimeout(5000);
-    await shot(page, `join-${attempt}`);
+    await shot(page, 'opened');
+
+    // Гостевой вход: заполняем видимые текстовые поля именем и жмём кнопку входа.
+    for (let attempt = 0; attempt < 6; attempt++) {
+      // Контекст страницы мог смениться при переходе DION — evaluate тогда кидает;
+      // считаем «не вошли» и продолжаем попытки.
+      let joined = false;
+      try {
+        joined = await page.evaluate(() =>
+          [...document.querySelectorAll('audio')].some((a) => a.srcObject && a.srcObject.getAudioTracks().length));
+      } catch {
+        joined = false;
+      }
+      if (joined) break;
+      const inputs = page.locator('input[type="text"]:visible, input:not([type]):visible');
+      for (let i = 0; i < await inputs.count(); i++) {
+        const el = inputs.nth(i);
+        if (!(await el.inputValue())) await el.fill(config.GUEST_NAME).catch(() => {});
+      }
+      const btn = page.getByRole('button', { name: /войти|присоединиться|продолжить|как гость|гост/i }).first();
+      if (await btn.count()) {
+        log(`нажимаю: ${(await btn.innerText().catch(() => '?')).trim()}`);
+        await btn.click().catch((e) => log(`клик не удался ${e.message}`));
+      } else {
+        log('кнопка входа не найдена');
+      }
+      await page.waitForTimeout(5000);
+      await shot(page, `join-${attempt}`);
+    }
+
+    // Успех входа — появился <audio> с аудиодорожками в srcObject.
+    const started = await page.evaluate(() =>
+      [...document.querySelectorAll('audio')].some((a) => a.srcObject && a.srcObject.getAudioTracks().length));
+    if (!started) {
+      await shot(page, 'failed');
+      await browser.close();
+      throw new JoinFailed('нет входящего аудио');
+    }
+
+    await shot(page, 'listening');
+    return { browser, context, page };
   }
 
-  // Успех входа — появился <audio> с аудиодорожками в srcObject.
-  const started = await page.evaluate(() =>
-    [...document.querySelectorAll('audio')].some((a) => a.srcObject && a.srcObject.getAudioTracks().length));
-  if (!started) {
-    await shot(page, 'failed');
-    await browser.close();
-    throw new JoinFailed('нет входящего аудио');
+  let result;
+  try {
+    result = await attemptJoin();
+  } catch (err) {
+    if (err instanceof JoinFailed) throw err;
+    // Страница/браузер упали (например «Target crashed» в locator.count/page.evaluate):
+    // закрываем браузер первой попытки (с .catch: он мог упасть) и пробуем с нуля.
+    log(`[browser] страница упала при входе: ${err.message}, повторяю с новым браузером`);
+    await last?.browser.close().catch(() => {});
+    try {
+      result = await attemptJoin();
+    } catch (err2) {
+      if (err2 instanceof JoinFailed) throw err2; // скриншот failed attemptJoin уже сделал
+      // Вторая неудача любого рода: скриншот failed, если страница ещё жива
+      // (screenshot с .catch), браузер закрываем, и JoinFailed — код выхода 2.
+      if (last?.page) await shot(last.page, 'failed');
+      await last?.browser.close().catch(() => {});
+      throw new JoinFailed(err2.message);
+    }
   }
-
-  await shot(page, 'listening');
+  const { browser, context, page } = result;
 
   // Смерть браузера: закрытие страницы, падение страницы или обрыв связи с браузером.
   // onGone(cb) — подписка; cb вызывается ровно один раз на первое событие.
@@ -345,79 +377,382 @@ export async function unmuteMicrophone(handle, log) {
 }
 
 // Показ (Эпик 4): демонстрация экрана гостем без реального экрана.
-// В странице создаётся canvas 1280×720 и подменяется navigator.mediaDevices.getDisplayMedia
+// В странице создаётся canvas 2560×1440 и подменяется navigator.mediaDevices.getDisplayMedia
 // так, чтобы она возвращала canvas.captureStream(10); нажатие #btn-screensharing-off
 // включает демонстрацию этого canvas.
 // Во время нашей демонстрации id кнопки меняется на btn-screensharing-on (нажатие останавливает);
 // когда экран показывает другой участник — btn-screensharing-disabled, начинать показ нельзя.
 // Все клики кнопок — с timeout 3000 мс: зависший элемент не держит очередь Показа.
 // Возвращает { draw(content), start(), stop(), isSharing(), isOtherSharing() };
-// content — {title, lines} из buildShow (src/render.mjs). Ошибки Playwright — лог и false.
-export async function installShow(handle, log = () => {}) {
+// content — {sections: [{title, items: [{text, meta}]}]} из buildShow (src/render.mjs).
+// dir — каталог встречи: в него saveSnapshot пишет кадры Показа (PNG).
+// Ошибки Playwright — лог и false.
+export async function installShow(handle, log = () => {}, dir = null) {
   const { page } = handle;
   const CLICK_TIMEOUT = 3000; // мс, таймаут кликов по кнопкам демонстрации
 
   await page.evaluate(() => {
     if (window.__showCanvas) return; // уже установлено
     const canvas = document.createElement('canvas');
-    canvas.width = 1280;
-    canvas.height = 720;
+    canvas.width = 2560;
+    canvas.height = 1440;
     canvas.style.display = 'none';
     document.body.appendChild(canvas);
     window.__showCanvas = canvas;
     const ctx = canvas.getContext('2d');
     let last = null; // последнее содержимое для перерисовки по таймеру
-    const MAX_W = 1160; // максимальная ширина текста в px (canvas 1280, отступ 60)
-    // Обрезка по ширине в px: посимвольно по measureText, хвост — «…».
-    const fitText = (s, maxWidth) => {
-      if (ctx.measureText(s).width <= maxWidth) return s;
-      let out = '';
-      for (const ch of s) {
-        if (ctx.measureText(out + ch + '…').width > maxWidth) break;
-        out += ch;
+
+    // Базовые размеры кадра (px): масштабируются вместе при нехватке высоты.
+    const PAD = 120; // поля кадра со всех сторон
+    const BASE_TITLE = 88; // заголовок секции (жирный)
+    const BASE_TEXT = 72; // текст item
+    const BASE_META = 52; // meta item
+    const LINE_H = 1.25; // межстрочный интервал (доля от размера шрифта)
+    const GAP_ITEM = 0.5; // отступ между items (в строках текста)
+    // Отступ между секциями — ровно 1 строка текущего масштаба: хвост каждой
+    // секции в макете пустой, а промежуток между секциями добавляет pack.
+    const GAP_SECTION = 1;
+    const TAIL_H = 24; // отступ линии под заголовком до первого item (не масштабируется)
+    const BG = '#111314';
+    const FG = '#f9fafb';
+    const META_ALPHA = 0.6; // прозрачность meta
+    const RULE_ALPHA = 0.2; // прозрачность линии под заголовком секции
+
+    // Перенос по словам: шрифт к моменту вызова уже выставлен; ничего не обрезается.
+    const wrapText = (s, maxWidth) => {
+      const words = String(s ?? '').split(/\s+/).filter(Boolean);
+      if (!words.length) return [''];
+      const out = [];
+      let line = '';
+      for (const word of words) {
+        const cand = line ? `${line} ${word}` : word;
+        if (line && ctx.measureText(cand).width > maxWidth) {
+          out.push(line);
+          line = word;
+        } else {
+          line = cand;
+        }
       }
-      return `${out}…`;
+      out.push(line);
+      return out;
     };
-    // Обрезка строки «суть — ответственный — срок»: если не влезает даже на минимальном
-    // шрифте, обрезаем только суть до первого « — », хвост (ответственный и срок) оставляем целиком.
-    const fitLine = (s, maxWidth) => {
-      if (ctx.measureText(s).width <= maxWidth) return s;
-      const idx = s.indexOf(' — ');
-      if (idx !== -1) {
-        const tail = s.slice(idx); // « — ответственный — срок»
-        const head = s.slice(0, idx);
-        return fitText(head, Math.max(0, maxWidth - ctx.measureText(tail).width)) + tail;
+
+    // Высота одного item при масштабе scale: перенесённый текст плюс meta (если есть)
+    // плюс отступ после item. Шрифт для measureText выставляет сама.
+    const itemHeight = (item, scale, colsWidth) => {
+      const lineH = BASE_TEXT * scale * LINE_H;
+      ctx.font = `${BASE_TEXT * scale}px sans-serif`;
+      let h = wrapText(item.text, colsWidth).length * lineH;
+      if (item.meta) {
+        ctx.font = `${BASE_META * scale}px sans-serif`;
+        h += wrapText(item.meta, colsWidth).length * BASE_META * scale * LINE_H;
       }
-      return fitText(s, maxWidth);
+      return h + GAP_ITEM * lineH;
     };
-    // Кадр: белый фон, заголовок жирным сверху, строки с общим подобранным размером шрифта от y=170.
+
+    // Форма слова «задача» для числа K: 1 задача, 2–4 задачи, 5+ задач
+    // (с учётом 11–14, 21, 101 и т.п.).
+    const pluralTasks = (n) => {
+      const a = n % 10;
+      const b = n % 100;
+      if (a === 1 && b !== 11) return 'задача';
+      if (a >= 2 && a <= 4 && !(b >= 12 && b <= 14)) return 'задачи';
+      return 'задач';
+    };
+
+    // Форма строки-свёртки для секции: «Задачи» показывает первые items
+    // («…и ещё K» с падежом по K), «Highlights» и «Темы» — последние
+    // («…ещё K раньше»).
+    const foldText = (section, dropped) =>
+      section.title === 'Задачи'
+        ? `…и ещё ${dropped} ${pluralTasks(dropped)}`
+        : `…ещё ${dropped} раньше`;
+
+    // Разметка секции при масштабе scale в колонке шириной colsWidth: целиком
+    // ВСЕ items, ничего не обрезается; только замеры, рисование не делает.
+    // Хвост tailH — отступ до следующей секции, ровно 1 строка текущего
+    // масштаба; в height он включён. Возвращает {col, height}.
+    const layoutSection = (section, scale, colsWidth) => {
+      const titleSize = BASE_TITLE * scale;
+      const lineH = BASE_TEXT * scale * LINE_H;
+      const headH = titleSize * LINE_H + TAIL_H; // заголовок + линия под ним + отступ
+      const items = (section.items ?? []).map((it) => ({
+        text: String(it?.text ?? ''),
+        meta: String(it?.meta ?? ''),
+      }));
+      const heights = items.map((item) => itemHeight(item, scale, colsWidth));
+      return {
+        col: {
+          title: String(section.title ?? ''),
+          items,
+          titleSize,
+          textSize: BASE_TEXT * scale,
+          metaSize: BASE_META * scale,
+          lineH,
+        },
+        height: headH + heights.reduce((a, b) => a + b, 0) + GAP_SECTION * lineH,
+      };
+    };
+
+    // Макет колонки (chronology или половина show_tasks) при масштабе scale:
+    // полностью раскладывает ВСЕ items всех секций и возвращает высоту колонки;
+    // ничего не обрезает. Возвращает {cols, height}: cols — секции сверху вниз с y
+    // (сумма высот предыдущих). Хвост (1 строка) — отступ ДО следующей секции:
+    // у последней секции хвост в высоту не входит (нижний край кадра не считаем).
+    const layoutColumn = (sections, scale, colsWidth) => {
+      const parts = sections.map((section) => layoutSection(section, scale, colsWidth));
+      if (parts.length) parts[parts.length - 1].height -= GAP_SECTION * BASE_TEXT * scale * LINE_H;
+      return { cols: packCols(parts), height: parts.reduce((a, p) => a + p.height, 0) };
+    };
+
+    // Обрезка секции (только когда и при scale 0.50 целиком не влезает): в
+    // бюджете budgetH (без хвоста) оставляются items, влезущие вместе со
+    // строкой-свёрткой: «Задачи» — первые, «Highlights»/«Темы» — последние.
+    // «Цель» не режется. Строка-свёртка: у «Задач» последней, у остальных
+    // первой. Возвращает {col, height}; height включает хвост (1 строка) — это
+    // отступ до следующей секции, у последней в колонке layoutColumn его снимает.
+    const clipSection = (section, scale, colsWidth, budgetH) => {
+      const titleSize = BASE_TITLE * scale;
+      const lineH = BASE_TEXT * scale * LINE_H;
+      const headH = titleSize * LINE_H + TAIL_H;
+      const tailH = GAP_SECTION * lineH;
+      const fromEnd = section.title !== 'Задачи'; // последние items, иначе первые
+      const items = (section.items ?? []).map((it) => ({
+        text: String(it?.text ?? ''),
+        meta: String(it?.meta ?? ''),
+      }));
+      const heights = items.map((item) => itemHeight(item, scale, colsWidth));
+      const build = (list, dropped) => ({
+        title: String(section.title ?? ''),
+        items: dropped
+          ? fromEnd
+            ? [{ text: foldText(section, dropped), meta: '' }, ...list]
+            : [...list, { text: foldText(section, dropped), meta: '' }]
+          : list,
+        titleSize,
+        textSize: BASE_TEXT * scale,
+        metaSize: BASE_META * scale,
+        lineH,
+      });
+      const fullH = headH + heights.reduce((a, b) => a + b, 0) + tailH;
+      if (section.title === 'Цель' || fullH <= budgetH + tailH)
+        return { col: build(items, 0), height: fullH };
+      // Высота строки-свёртки при K скрытых items (K = 0 — свёртки нет).
+      const rowH = (k) => (k ? itemHeight({ text: foldText(section, k), meta: '' }, scale, colsWidth) : 0);
+      // Полная высота блока с K скрытых (0..items.length) — пересчёт полный, без
+      // предположений о монотонности (текст свёртки меняется вместе с K).
+      const blockH = (k) => {
+        const shown = items.length - k;
+        const taken = fromEnd
+          ? heights.slice(items.length - shown).reduce((a, b) => a + b, 0)
+          : heights.slice(0, shown).reduce((a, b) => a + b, 0);
+        return headH + taken + rowH(k) + tailH;
+      };
+      // Минимум K (максимум принятых items), при котором блок со строкой-свёрткой
+      // влезает в бюджет (с учётом хвоста). При K = items.length остаётся одна
+      // свёртка: headH + rowH + tailH <= minBlock <= budgetH + tailH — влезает.
+      let dropped = items.length;
+      for (let k = 0; k < items.length; k++) {
+        if (blockH(k) <= budgetH + tailH) {
+          dropped = k;
+          break;
+        }
+      }
+      const shown = items.length - dropped;
+      const from = fromEnd ? dropped : 0;
+      return {
+        col: build(items.slice(from, from + shown), dropped),
+        height: blockH(dropped),
+      };
+    };
+
+    // Итоговая раскладка колонки при минимальном масштабе, когда целиком не
+    // влезает: обрезает режущие секции, в одной колонке сначала «Темы», затем
+    // «Highlights»; «Цель» целиком. Режущие секции делят остаток после
+    // фиксированных поровну: кто влезает целиком — освобождает долю остальным;
+    // если целиком в долю не влезает никто, у каждой остаётся минимум —
+    // заголовок плюс одна строка-свёртка (иначе одна секция съедает долю и у
+    // остальных не остаётся ни одного item). Возвращает {cols, height} в тех
+    // же терминах, что и layoutColumn.
+    const clipColumn = (sections, scale, colsWidth, maxHeight) => {
+      const lineH = BASE_TEXT * scale * LINE_H;
+      const gapH = GAP_SECTION * lineH;
+      // Порядок обрезки: «Темы» и «Задачи» (0) раньше «Highlights» (1); «Цель» не режется.
+      const cut = (s) => (s.title === 'Цель' ? -1 : s.title === 'Highlights' ? 1 : 0);
+      const order = sections.map((s, i) => (cut(s) === -1 ? -1 : i)).filter((i) => i !== -1)
+        .sort((a, b) => cut(sections[a]) - cut(sections[b]));
+      const full = sections.map((section) => layoutSection(section, scale, colsWidth));
+      // Хвост последней секции — отступ за последним item, не высота колонки
+      // (как в layoutColumn): иначе бюджет завышается на строку и кадр
+      // переполняется.
+      const lastTail = full.length ? GAP_SECTION * BASE_TEXT * scale * LINE_H : 0;
+      if (full.length) full[full.length - 1].height -= lastTail;
+      const foldable = sections.map((s) => cut(s) !== -1);
+      const totalOf = (list) => list.reduce((a, p) => a + p.height, 0);
+      const fixedTotal = sections.reduce((a, s, i) => a + (foldable[i] ? 0 : full[i].height), 0);
+      // Минимум режущей секции: заголовок + одна строка-свёртка + хвост.
+      const minBlock = (i) => {
+        const rowH = itemHeight({ text: foldText(sections[i], (sections[i].items ?? []).length), meta: '' }, scale, colsWidth);
+        // Хвост нужен только не последней секции (у последней layoutColumn его снимает).
+        const tail = i === sections.length - 1 ? 0 : gapH;
+        return BASE_TITLE * scale * LINE_H + TAIL_H + rowH + tail;
+      };
+      const minTotal = fixedTotal + order.reduce((a, i) => a + minBlock(i), 0);
+      // Минимальные свёртки вместе с фиксированными секциями не влезают:
+      // фиксированные важнее, оставляем всё целиком (масштаба 50% дальше некуда).
+      if (minTotal > maxHeight) return { cols: packCols(full), height: totalOf(full) };
+      // Полная высота (с хвостом) каждой режущей секции: равная доля остатка
+      // после фиксированных и уже зафиксированных высот; освобождённые доли
+      // уходят остальным. Доля не меньше минимума секции, а сумма долей равна
+      // остатку — колонка укладывается в maxHeight точно.
+      const heights = sections.map(() => null); // null = секция целиком (ещё не решена)
+      let active = [...order];
+      let guard = order.length + 1;
+      while (active.length && guard-- > 0) {
+        const rest = maxHeight - fixedTotal - active.reduce((a, i) => a + (heights[i] ?? 0), 0);
+        const share = Math.max(0, rest) / active.length;
+        const done = active.filter((i) => full[i].height <= share + 1e-9);
+        if (!done.length) {
+          // Целиком в долю не влезает никто: каждой активной — её минимум.
+          for (const i of active) heights[i] = Math.max(minBlock(i), share);
+          active = [];
+          break;
+        }
+        for (const i of done) heights[i] = full[i].height;
+        active = active.filter((i) => !done.includes(i));
+      }
+      // Фактическая высота секции может быть меньше выделенной доли (свёртка
+      // короче скрытых items) — переполнение исключено; доли, у которых высота
+      // вышла больше доли (длинная свёртка), урезаем до фактического остатка.
+      // Бюджет без хвоста: у последней секции хвост в высоту не входит.
+      const budgetOf = (i) => heights[i] - (i === sections.length - 1 ? 0 : gapH);
+      const parts = sections.map((section, i) =>
+        heights[i] === null ? full[i] : clipSection(section, scale, colsWidth, budgetOf(i)));
+      for (let k = 0; k < order.length * 3 && totalOf(parts) > maxHeight + 1e-9; k++) {
+        const i = order[order.length - 1 - (k % order.length)];
+        if (heights[i] === null) continue;
+        const others = parts.reduce((a, p, j) => a + (j === i ? 0 : parts[j].height), 0);
+        const h = Math.max(minBlock(i), Math.min(heights[i], maxHeight - others));
+        if (h >= heights[i] - 1e-9) continue;
+        heights[i] = h;
+        parts[i] = clipSection(sections[i], scale, colsWidth, budgetOf(i));
+      }
+      return { cols: packCols(parts), height: totalOf(parts) };
+    };
+
+    // Сборка секций в колонку: y каждой — сумма высот предыдущих. Хвост каждой
+    // секции — её отступ до следующей (1 строка) или нижний край кадра у
+    // последней; высота колонки сравнивается с бюджетом как сумма высот,
+    // поэтому переполнение исключено.
+    const packCols = (parts) => {
+      let y = 0;
+      return parts.map((p, i) => {
+        const at = y;
+        y += p.height;
+        return { col: p.col, y: at };
+      });
+    };
+
+    // Отрисовка секции: заголовок жирным с линией под ним, items с переносом,
+    // meta — отдельной строкой меньшим шрифтом и прозрачностью.
+    const drawSection = (col, x, y, width) => {
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = FG;
+      ctx.font = `bold ${col.titleSize}px sans-serif`;
+      y += col.titleSize * LINE_H; // базовая линия заголовка (высота строки = titleSize * LINE_H)
+      ctx.fillText(col.title, x, y);
+      y += 0.25 * col.titleSize;
+      ctx.globalAlpha = RULE_ALPHA;
+      ctx.fillRect(x, y, width, Math.max(2, Math.round(col.titleSize * 0.03)));
+      ctx.globalAlpha = 1;
+      y += TAIL_H;
+      for (const item of col.items) {
+        if (item.text) {
+          ctx.font = `${col.textSize}px sans-serif`;
+          for (const line of wrapText(item.text, width)) {
+            y += col.lineH;
+            ctx.fillText(line, x, y);
+          }
+        }
+        if (item.meta) {
+          ctx.font = `${col.metaSize}px sans-serif`;
+          ctx.globalAlpha = META_ALPHA;
+          for (const line of wrapText(item.meta, width)) {
+            y += col.metaSize * LINE_H;
+            ctx.fillText(line, x, y);
+          }
+          ctx.globalAlpha = 1;
+        }
+        y += GAP_ITEM * col.lineH;
+      }
+    };
+
+    // Кадр: тёмный фон, секции с подобранным масштабом. Две секции (show_tasks) —
+    // колонками 60/40 с вертикальной линией между ними; иначе — одной колонкой.
     window.__showDraw = (content) => {
       last = content ?? last;
-      ctx.fillStyle = '#ffffff';
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = BG;
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       if (!last) return;
-      ctx.fillStyle = '#1a1a1a';
-      // Заголовок: bold 56px, при необходимости уменьшать на 4px до 40px, затем обрезать.
-      const title = String(last.title ?? '');
-      let titleSize = 56;
-      ctx.font = `bold ${titleSize}px sans-serif`;
-      while (titleSize > 40 && ctx.measureText(title).width > MAX_W) {
-        titleSize -= 4;
-        ctx.font = `bold ${titleSize}px sans-serif`;
+      const sections = Array.isArray(last.sections) ? last.sections : [];
+      if (!sections.length) {
+        if (last.empty) {
+          ctx.fillStyle = FG;
+          ctx.font = `${BASE_TEXT}px sans-serif`;
+          ctx.fillText(String(last.empty), PAD, PAD + BASE_TEXT);
+        }
+        return;
       }
-      ctx.fillText(fitText(title, MAX_W), 60, 90);
-      // Строки: общий размер от 40px, уменьшать на 2px до 28px, пока самая широкая не влезет.
-      const lines = (last.lines ?? []).map((line) => String(line));
-      let lineSize = 40;
-      ctx.font = `${lineSize}px sans-serif`;
-      while (lineSize > 28 && lines.some((line) => ctx.measureText(line).width > MAX_W)) {
-        lineSize -= 2;
-        ctx.font = `${lineSize}px sans-serif`;
+      const twoColumns = sections.length === 2;
+      const innerW = canvas.width - 2 * PAD;
+      const innerH = canvas.height - 2 * PAD;
+      const gap = 80; // зазор между колонками (в него встаёт вертикальная линия)
+      const leftX = PAD;
+      const leftW = twoColumns ? Math.round(innerW * 0.6) - gap / 2 : innerW;
+      const rightX = PAD + Math.round(innerW * 0.6) + gap / 2;
+      const rightW = innerW - Math.round(innerW * 0.6) - gap / 2;
+      const ruleX = PAD + Math.round(innerW * 0.6); // ось вертикальной линии между колонками
+      // Масштаб: от базового вниз шагом 5% до 50%; каждый кадр раскладывается
+      // ЦЕЛИКОМ (все items), берётся первый масштаб, где каждая колонка влезает
+      // в innerH без обрезки. Если и на 50% не влезает — рисуем с обрезкой.
+      let scale = 1;
+      let fits = false;
+      for (;;) {
+        const h = twoColumns
+          ? Math.max(
+              layoutColumn([sections[0]], scale, leftW).height,
+              layoutColumn([sections[1]], scale, rightW).height,
+            )
+          : layoutColumn(sections, scale, innerW).height;
+        if (h <= innerH) {
+          fits = true;
+          break;
+        }
+        if (scale <= 0.5 + 1e-9) break;
+        scale = Math.round((scale - 0.05) * 100) / 100;
+        if (scale < 0.5) scale = 0.5;
       }
-      let y = 170;
-      for (const line of lines) {
-        ctx.fillText(fitLine(line, MAX_W), 60, y);
-        y += lineSize * 1.3;
+      ctx.fillStyle = FG;
+      // Колонки: целиком при найденном масштабе; при 0.50 без вместимости —
+      // с обрезкой режущих секций (clipColumn), кадр не переполняется.
+      const layout = (secs, width) =>
+        fits ? layoutColumn(secs, scale, width) : clipColumn(secs, scale, width, innerH);
+      if (twoColumns) {
+        const left = layout([sections[0]], leftW);
+        const right = layout([sections[1]], rightW);
+        drawSection(left.cols[0].col, leftX, PAD + left.cols[0].y, leftW);
+        drawSection(right.cols[0].col, rightX, PAD + right.cols[0].y, rightW);
+        // Вертикальная линия между колонками.
+        ctx.globalAlpha = RULE_ALPHA;
+        ctx.fillStyle = FG;
+        const ruleW = Math.max(2, Math.round(left.cols[0].col.titleSize * 0.03));
+        ctx.fillRect(ruleX - Math.round(ruleW / 2), PAD, ruleW, innerH);
+        ctx.globalAlpha = 1;
+      } else {
+        // Секции одной колонкой идут сверху вниз, y каждой — из макета.
+        const { cols } = layout(sections, innerW);
+        for (const { col, y } of cols) drawSection(col, PAD, PAD + y, innerW);
       }
     };
     window.__showDraw(null);
@@ -432,7 +767,7 @@ export async function installShow(handle, log = () => {}) {
   const visible = (id) => page.locator(`#${id}`).first().isVisible().catch(() => false);
 
   return {
-    // Нарисовать содержимое кадра {title, lines}.
+    // Нарисовать содержимое кадра {sections} из buildShow.
     async draw(content) {
       try {
         await page.evaluate((c) => window.__showDraw(c), content);
@@ -490,6 +825,42 @@ export async function installShow(handle, log = () => {}) {
       } catch (err) {
         log(`show.isOtherSharing: ${err.message}`);
         return false;
+      }
+    },
+
+    // Текущий кадр canvas как Buffer PNG (то, что видят участники) или null.
+    // В странице canvas.toDataURL('image/png'), base64 декодируется в Node.
+    async snapshot() {
+      try {
+        const dataUrl = await page.evaluate(() => window.__showCanvas.toDataURL('image/png'));
+        const b64 = typeof dataUrl === 'string' ? dataUrl.replace(/^data:image\/png;base64,/, '') : null;
+        if (!b64) {
+          log('show.snapshot: пустой кадр');
+          return null;
+        }
+        return Buffer.from(b64, 'base64');
+      } catch (err) {
+        log(`show.snapshot: ${err.message}`);
+        return null;
+      }
+    },
+
+    // Сохранить кадр Показа в каталог встречи как `${dir}/${name}`;
+    // возвращает имя файла или null (нет каталога, кадра или ошибка записи).
+    async saveSnapshot(name) {
+      if (!dir) {
+        log('show.saveSnapshot: каталог встречи не задан');
+        return null;
+      }
+      const png = await this.snapshot();
+      if (!png) return null;
+      try {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(`${dir}/${name}`, png);
+        return name;
+      } catch (err) {
+        log(`show.saveSnapshot: ${err.message}`);
+        return null;
       }
     },
   };

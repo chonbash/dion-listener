@@ -27,7 +27,7 @@ const OUT_ROOT = process.env.OUT_ROOT || '/out';
 
 export const config = {
   ROOM_URL,
-  GUEST_NAME: process.env.GUEST_NAME || 'Запись встречи (ИИ)',
+  GUEST_NAME: process.env.GUEST_NAME || 'Любезный друг (ИИ, запись)',
   LLM_URL: process.env.LLM_URL || 'http://host.docker.internal:11234',
   ASR_URL: process.env.ASR_URL || 'http://host.docker.internal:11234',
   LLM_MODEL: process.env.LLM_MODEL || 'ddalcu/Qwen3.8-Flash-Next-MLX-Serve-mixed-4-8bit',
@@ -38,6 +38,9 @@ export const config = {
   ALONE_SECONDS: Number(process.env.ALONE_SECONDS || 60),
   // Сколько секунд ждать, если с момента входа в комнате никого, кроме бота, так и не было.
   EMPTY_SECONDS: Number(process.env.EMPTY_SECONDS || 900),
+  // Тихий режим: только слушает — без демонстрации экрана и реакции на команды экраном.
+  // '1' или 'true' (без регистра) — true; по умолчанию false.
+  SILENT: ['1', 'true'].includes(String(process.env.SILENT ?? '').trim().toLowerCase()),
   OUT_ROOT,
   room,
   // Текст ошибки парсинга ROOM_URL (null, если ссылка корректна).
@@ -75,6 +78,8 @@ export function resolveMeetingDir(cfg) {
     // Нет каталога OUT_ROOT — встреча новая.
     return cfg.meetingDir;
   }
+  // В OUT_ROOT нет ни одного каталога этой комнаты — встреча новая.
+  if (candidates.length === 0) return cfg.meetingDir;
   // Порядок: базовое имя (YYYYMMDD-HHMM-<room>), затем числовой суффикс.
   candidates.sort((a, b) => {
     const [baseA, suffixA] = splitName(a);
