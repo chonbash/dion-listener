@@ -2,8 +2,8 @@
 // Работает на хосте (Node 22+, ES-модули, без npm-зависимостей): docker, каталоги out/,
 // чтение журнала встреч через src/lib. Все вызовы docker — execFile без shell.
 import { execFile } from 'node:child_process';
-import { readdirSync, existsSync } from 'node:fs';
-import { dirname, join as pathJoin } from 'node:path';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join as pathJoin, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readEvents } from '../../src/lib/journal.mjs';
@@ -13,8 +13,9 @@ const execFileAsync = promisify(execFile);
 
 // Корень репозитория — от расположения этого модуля (bin/lib/core.mjs).
 export const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
-// Каталог результатов встреч (в контейнере монтируется в /out).
-export const OUT = pathJoin(ROOT, 'out');
+// Каталог результатов встреч: OUT_ROOT (как у слушателя), по умолчанию — out/ репозитория.
+// Путь разворачивается в абсолютный: относительный OUT ломал бы -v при запуске не из корня.
+export const OUT = process.env.OUT_ROOT ? resolve(process.env.OUT_ROOT) : pathJoin(ROOT, 'out');
 
 const IMAGE = 'dion-listener';
 
@@ -30,6 +31,10 @@ async function docker(...args) {
   }
 }
 
+// Имя комнаты: латиница/цифры, не начинается с дефиса, до 64 символов
+// (совпадает с ограничениями имён docker и с реальными адресами dion.vc).
+const ROOM_RE = /^[a-z0-9][a-z0-9-]{0,63}$/i;
+
 // Комната из ссылки: только https://dion.vc/…, берём последний сегмент пути.
 export function roomFromUrl(url) {
   let parsed;
@@ -44,6 +49,10 @@ export function roomFromUrl(url) {
   const parts = parsed.pathname.split('/').filter(Boolean);
   const room = parts[parts.length - 1];
   if (!room) throw new Error('нужна ссылка вида https://dion.vc/event/<комната>');
+  // Комната идёт в имя контейнера и в docker-фильтры (regex) — не пропускаем постороннее.
+  if (!ROOM_RE.test(room)) {
+    throw new Error(`некорректное имя комнаты: ${room}`);
+  }
   return room;
 }
 
@@ -54,10 +63,14 @@ export function hostTimeZone() {
 }
 
 // Собрать образ dion-listener, если его ещё нет.
-export async function ensureImage() {
+// build=false — не собирать (нужно для HTTP-запроса): вместо долгой сборки — ошибка.
+export async function ensureImage({ build = true } = {}) {
   try {
     await execFileAsync('docker', ['image', 'inspect', IMAGE]);
   } catch {
+    if (!build) {
+      throw new Error(`образ ${IMAGE} не найден — соберите образ: docker build -t ${IMAGE} .`);
+    }
     console.log(`Образ ${IMAGE} не найден — собираю…`);
     // Вывод сборки — в консоль (stdout/stderr перехватываем и печатаем как есть).
     try {
@@ -75,7 +88,8 @@ export async function ensureImage() {
 
 // Подключить друга в комнату: имя контейнера friend-<room>.
 // silent — тихий режим (SILENT=1 в контейнере): только слушает, ничего не говорит.
-export async function join(url, { name, silent } = {}) {
+// build=false — не собирать образ внутри вызова (HTTP-панель): если образа нет — ошибка.
+export async function join(url, { name, silent, build = true } = {}) {
   const room = roomFromUrl(url);
   const container = `friend-${room}`;
   const state = await docker('ps', '-q', '--filter', `name=^/${container}$`, '--filter', 'status=running');
@@ -83,7 +97,7 @@ export async function join(url, { name, silent } = {}) {
   // Остановленный контейнер с таким именем мешает запуску — удаляем.
   const any = await docker('ps', '-aq', '--filter', `name=^/${container}$`);
   if (any.trim()) await docker('rm', container);
-  await ensureImage();
+  await ensureImage({ build });
   const args = [
     'run', '-d',
     '--name', container,
@@ -116,9 +130,38 @@ export async function stopAll() {
   await docker('stop', '-t', '30', ...ids.trim().split('\n'));
 }
 
+// Комната из метки docker: только валидное имя, иначе null.
+// Метки читаются строкой через запятую, и значение с запятой ломает разбор.
+function labelRoom(labels) {
+  const room = labels['dion-room'];
+  return room && ROOM_RE.test(room) ? room : null;
+}
+
+// «2026-11-18 10:49:06 +0300 MSK» → epoch ms; null, если строка не распознана.
+// Docker на этой машине отдаёт CreatedAt именно так (не RFC3339), Date.parse — NaN.
+function parseDockerTime(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})/.exec(String(s ?? ''));
+  if (!m) return null;
+  const sign = m[7] === '-' ? -1 : 1;
+  const offsetMs = sign * (Number(m[8]) * 60 + Number(m[9])) * 60_000;
+  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])) - offsetMs;
+}
+
+// epoch ms → ISO-строка (наружу отдаём только её), null — если время не распознано.
+function toIso(ms) {
+  return ms == null ? null : new Date(ms).toISOString();
+}
+
+// Время создания контейнера из docker ps → epoch ms (или null).
+function containerStartedMs(row) {
+  const direct = Date.parse(String(row.CreatedAt ?? ''));
+  if (!Number.isNaN(direct)) return direct;
+  return parseDockerTime(row.CreatedAt ?? row.RunningFor);
+}
+
 // Контейнеры друзей (запущенные и остановленные) → [{room, container, state, exitCode, startedAt, silent}].
 export async function active() {
-  const out = await docker('ps', '-a', '--filter', 'label=dion-friend=1', '--format', 'json');
+  const out = await docker('ps', '-a', '--filter', 'label=dion-friend=1', '--format', '{{json .}}');
   const rows = [];
   for (const line of out.split('\n')) {
     if (!line.trim()) continue;
@@ -136,11 +179,12 @@ export async function active() {
     // «Exited (2) …» — код выхода из статуса; у запущенного — null.
     const m = /Exited \((\d+)\)/.exec(String(row.Status ?? ''));
     rows.push({
-      room: labels['dion-room'] ?? null,
+      room: labelRoom(labels),
       container: row.Names,
       state: row.State === 'running' ? 'running' : 'exited',
       exitCode: m ? Number(m[1]) : null,
-      startedAt: row.CreatedAt ?? null,
+      // ISO-время создания контейнера; null — если docker отдал непонятный формат.
+      startedAt: toIso(containerStartedMs(row)),
       silent: labels['dion-silent'] === '1',
     });
   }
@@ -150,6 +194,10 @@ export async function active() {
 // Каталоги встреч: YYYYMMDD-HHMM-<комната>, при повторе в ту же минуту — суффикс -N.
 // Каталоги говоруна (talker-*) и диагностики (diag-*) не встречаются — не проходят по шаблону.
 const MEETING_DIR = /^(\d{8}-\d{4})-(.+?)(?:-\d+)?$/;
+
+// Кэш встреч по mtime журнала каждого каталога: /api/status опрашивается каждые 5 с,
+// и перечитывать все events.jsonl на каждый поллинг не нужно.
+const meetingCache = new Map();
 
 // Встречи из out/ по убыванию: сведения из журнала (readEvents + reduce).
 export function meetings() {
@@ -169,21 +217,40 @@ export function meetings() {
   // Имена YYYYMMDD-HHMM-… лексикографически совпадают с хронологическими.
   dirs.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
   const result = [];
+  const seen = new Set();
   for (const { name, stamp, room: roomFromDir } of dirs) {
     const dir = pathJoin(OUT, name);
-    const events = readEvents(dir);
-    const state = reduce(events);
-    // Комната из события meeting.joined: имя каталога может обрезать комнату
-    // с цифровым суффиксом («dvzhdanov-1» → «dvzhdanov» как суффикс повтора).
-    const joined = events.find((ev) => ev.type === 'meeting.joined' && typeof ev.room === 'string' && ev.room);
-    const room = joined ? joined.room : roomFromDir;
-    let lastEventT = null;
-    for (const ev of events) if (typeof ev.t === 'number') lastEventT = ev.t;
-    // Начало: время входа, иначе — из метки каталога (встреча без журнала пуста, но видна).
-    const startedAt = state.joinedAt ?? Date.parse(
+    seen.add(name);
+    // Момент входа: meeting.joined, иначе время метки каталога (встреча без журнала пуста, но видна).
+    const stampMs = Date.parse(
       `${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)}T${stamp.slice(9, 11)}:${stamp.slice(11, 13)}:00`,
     );
+    const journalPath = pathJoin(dir, 'events.jsonl');
+    let mtimeMs = null;
+    try {
+      mtimeMs = statSync(journalPath).mtimeMs;
+    } catch {
+      // журнала нет: mtimeMs === null — при появлении журнала кэш должен промахнуться
+    }
+    const cached = meetingCache.get(name);
+    if (cached && cached.mtimeMs === mtimeMs) {
+      result.push(cached.meeting);
+      continue;
+    }
+    const events = readEvents(dir);
+    const state = reduce(events);
+    // Комната: из события meeting.joined, иначе — из имени каталога. Живой журнал
+    // (есть события, входа нет — встреча ещё не вошла) отвечает meeting.joined,
+    // иначе имя режется суффиксом повтора: «dvzhdanov-1» → «dvzhdanov».
+    const joined = events.find((ev) => ev.type === 'meeting.joined' && typeof ev.room === 'string' && ev.room);
+    const room = joined ? joined.room : events.length ? name.slice(stamp.length + 1) : roomFromDir;
+    let lastEventT = null;
+    for (const ev of events) if (typeof ev.t === 'number') lastEventT = ev.t;
+    const startedAt = state.joinedAt ?? stampMs;
     const endedAt = state.leftAt ?? null;
+    // Встреча считается идущей, только если в журнале есть вход и он не закрыт:
+    // каталог неудачного входа (без meeting.joined) — «не вошёл», а не «идёт».
+    const inProgress = state.joinedAt != null && endedAt === null;
     let files = [];
     try {
       files = readdirSync(dir).filter((f) => f.startsWith('show-') && f.endsWith('.png')).sort();
@@ -192,13 +259,14 @@ export function meetings() {
     }
     const durationMin =
       startedAt != null && endedAt != null ? Math.max(0, Math.round((endedAt - startedAt) / 60000)) : null;
-    result.push({
+    const meeting = {
       dir,
       room,
       startedAt,
       // Метка каталога YYYYMMDD-HHMM → «18.11.2026 07:03».
       startedAtLabel: `${stamp.slice(6, 8)}.${stamp.slice(4, 6)}.${stamp.slice(0, 4)} ${stamp.slice(9, 11)}:${stamp.slice(11, 13)}`,
       endedAt,
+      inProgress,
       durationMin,
       phrases: state.phrases.length,
       tasks: state.tasks.size,
@@ -206,7 +274,10 @@ export function meetings() {
       goal: state.goal,
       lastActivityAt: lastEventT,
       files,
-    });
+    };
+    result.push(meeting);
+    meetingCache.set(name, { mtimeMs, meeting });
   }
+  for (const name of [...meetingCache.keys()]) if (!seen.has(name)) meetingCache.delete(name);
   return result;
 }

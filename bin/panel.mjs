@@ -22,7 +22,9 @@ function esc(s) {
 }
 
 // Инлайновые элементы: картинки, ссылки, **жирный**, `код`. Вход уже экранирован;
-// URL из журнала фильтруем: только относительные пути и http(s).
+// URL из журнала фильтруем: и картинки, и ссылки — только относительные пути внутри
+// каталога встречи. Внешние URL в <img>/<a> не превращаем: текст из речи не должен
+// дёргать сеть и вести на чужие сайты с машины оператора.
 function inline(escaped) {
   return escaped
     .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, alt, url) =>
@@ -33,8 +35,13 @@ function inline(escaped) {
     .replace(/`([^`]+)`/g, '<code>$1</code>');
 }
 
+// Ссылка или картинка: только относительный путь внутри каталога встречи — протокол
+// пишет их сам и только такие («show-01-show_tasks.png»). Схемы (http, javascript:,
+// data:), «/…», «//host» и «/\host» (браузер разворачивает их в http://host) — мимо.
 function safeUrl(url) {
-  return /^(\/|https?:\/\/|\.\/|out\/)/i.test(url) && !/^\/\//.test(url);
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return false;
+  if (/^[/\\]/.test(url)) return false;
+  return !url.includes('..') && url.trim() !== '';
 }
 
 function isTableRow(line) {
@@ -47,8 +54,14 @@ function isTableSep(line) {
   return isTableRow(line) && /^\|?[\s:|-]+\|?$/.test(line.trim()) && line.includes('-');
 }
 
+// Ячейки строки таблицы: режем по незаэкранированным «|»; «\|» — часть текста (так пишет render.mjs).
 function splitRow(line) {
-  return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split(/(?<!\\)\|/)
+    .map((c) => c.trim().replaceAll('\\|', '|'));
 }
 
 function renderMarkdown(src) {
@@ -212,7 +225,8 @@ const PANEL_JS = [
   "    if (a.state === 'running') badge = '<span class=\"badge ok\">в комнате</span>';",
   "    else if (a.exitCode === 2) badge = '<span class=\"badge err\">не вошёл</span>';",
   "    const min = m && m.durationMin != null ? m.durationMin",
-  "      : (a.state === 'running' ? minsSince((m && m.startedAt) || (a.startedAt ? Date.parse(a.startedAt) : null)) : null);",
+  // «идёт» — только если встреча действительно идёт (в журнале есть незакрытый вход).
+  "      : (a.state === 'running' && m && m.inProgress ? minsSince(m.startedAt || (a.startedAt ? Date.parse(a.startedAt) : null)) : null);",
   "    const dir = m ? encodeURIComponent(m.dir_name) : null;",
   "    return '<div class=\"card\">' +",
   // Пометка о тихом режиме (SILENT=1) рядом с состоянием.
@@ -234,7 +248,7 @@ const PANEL_JS = [
   "    meets.map((m) => '<tr>' +",
   "      '<td>' + esc(m.startedAtLabel) + '</td>' +",
   "      '<td>' + esc(m.room) + '</td>' +",
-  "      '<td>' + (m.durationMin != null ? m.durationMin + ' мин' : 'идёт') + '</td>' +",
+  "      '<td>' + (m.durationMin != null ? m.durationMin + ' мин' : (m.inProgress ? 'идёт' : 'завершена')) + '</td>' +",
   "      '<td>' + m.tasks + '</td>' +",
   "      '<td class=\"muted\">' + esc(m.goal || '—') + '</td>' +",
   "      '<td><a href=\"/m/' + encodeURIComponent(m.dir_name) + '/\">Открыть</a></td>' +",
@@ -314,6 +328,8 @@ ${PANEL_JS}
 `);
 
 // Страница встречи: protocol.md + галерея кадров show-*.png.
+// base href — со слэшем на конце: относительные ссылки протокола (кадры) должны
+// разрешаться внутри /m/<каталог>/, а не на уровне корня панели.
 function meetingPage(meet) {
   const dir = basename(meet.dir);
   const protocolPath = pathJoin(meet.dir, 'protocol.md');
@@ -337,6 +353,7 @@ function meetingPage(meet) {
     ? `<div class="row"><a href="/m/${encodeURIComponent(dir)}/transcript">Полная расшифровка (transcript.md)</a></div>`
     : '';
   return page(`Встреча ${meet.room}`, `
+<base href="/m/${encodeURIComponent(dir)}/">
 <div class="row" style="justify-content:space-between">
   <a href="/">← Панель управления</a>
   <span class="muted">${esc(meet.startedAtLabel)} · ${esc(meet.room)}</span>
@@ -361,9 +378,11 @@ function transcriptPage(meet) {
 
 // ---------- HTTP-сервер ----------
 
-function send(res, code, type, body) {
+function send(res, code, type, body, location) {
   if (Buffer.isBuffer(body) || typeof body?.pipe === 'function') {
-    res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' });
+    res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store', ...SECURITY_HEADERS });
+    // Файл мог исчезнуть между проверкой и чтением — иначе необработанный error уронит панель.
+    body.on('error', () => res.destroy());
     body.pipe(res);
     return;
   }
@@ -372,6 +391,8 @@ function send(res, code, type, body) {
     'content-type': type,
     'content-length': buf.length,
     'cache-control': 'no-store',
+    ...SECURITY_HEADERS,
+    ...(location ? { location } : {}),
   });
   res.end(buf);
 }
@@ -382,6 +403,43 @@ function sendJson(res, code, obj) {
 
 function notFound(res) {
   send(res, 404, 'text/plain; charset=utf-8', 'Не найдено\n');
+}
+
+// Заголовки безопасности на все ответы: панель нельзя встроить в iframe (clickjacking).
+const SECURITY_HEADERS = {
+  'x-frame-options': 'DENY',
+  'content-security-policy':
+    "default-src 'self'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'",
+};
+
+// Проверка Host: только «127.0.0.1:<порт>», «localhost:<порт>» или «PANEL_HOST:<порт>».
+// Защита от DNS-rebinding: страница на чужом домене после смены DNS на 127.0.0.1
+// пришла бы на панель с Host вида evil.example — такой Host отклоняем.
+function allowedHost(req) {
+  const host = String(req.headers.host || '');
+  if (!host) return false;
+  let parsed;
+  try {
+    parsed = new URL(`http://${host}`); // хост с портом; IPv6-скобки URL разбирает сам
+  } catch {
+    return false;
+  }
+  if (parsed.port && parsed.port !== String(PORT)) return false;
+  return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === HOST;
+}
+
+// Для POST сверяем Origin (если он есть) с хостом панели: запрос с чужого источника — мимо.
+function allowedOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // curl и одностраничные клиенты без CORS Origin не шлют
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  const samePort = !parsed.port || parsed.port === String(PORT);
+  return (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === HOST) && samePort;
 }
 
 // Тело POST: только application/json, до 64 КБ.
@@ -415,7 +473,9 @@ function readJson(req) {
 }
 
 // Белые списки путей: каталог — только из meetings(), файл — по шаблону.
+// Файлы журнала и служебные файлы встречи наружу не отдаём (events.jsonl, *.tmp и прочее).
 const FILE_RE = /^[\w.-]+$/;
+const FILE_DENY = [/^events\.jsonl$/i, /\.tmp$/i, /^\./];
 const MIME = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -429,8 +489,21 @@ const MIME = {
 };
 
 async function handler(req, res) {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const path = decodeURIComponent(url.pathname);
+  // Host из запроса проверяем до разбора пути: панель отвечает только «своему» хосту.
+  if (!allowedHost(req)) {
+    return send(res, 403, 'text/plain; charset=utf-8', 'Host не совпадает с адресом панели\n');
+  }
+  if (req.method === 'POST' && !allowedOrigin(req)) {
+    return send(res, 403, 'text/plain; charset=utf-8', 'Источник запроса не совпадает с панелью\n');
+  }
+
+  let pathname;
+  try {
+    pathname = decodeURIComponent(new URL(req.url, `http://${req.headers.host}`).pathname);
+  } catch {
+    return send(res, 400, 'text/plain; charset=utf-8', 'Некорректный путь запроса\n');
+  }
+  const path = pathname;
 
   if (req.method === 'GET' && path === '/') {
     return send(res, 200, 'text/html; charset=utf-8', PANEL_HTML);
@@ -438,7 +511,8 @@ async function handler(req, res) {
 
   if (req.method === 'GET' && path === '/api/status') {
     const acts = await active();
-    const meets = meetings().slice(0, 30).map((m) => ({ ...m, dir_name: basename(m.dir) }));
+    // dir_name — имя каталога встречи; абсолютный путь dir клиенту не отдаём.
+    const meets = meetings().slice(0, 30).map(({ dir, ...m }) => ({ ...m, dir_name: basename(dir) }));
     return sendJson(res, 200, { active: acts, meetings: meets });
   }
 
@@ -446,9 +520,12 @@ async function handler(req, res) {
     try {
       const body = await readJson(req);
       // Ссылку проверяет roomFromUrl внутри join: только https://dion.vc/…
+      // build: false — не собирать docker-образ внутри HTTP-запроса.
       const { room } = await coreJoin(String(body.url || ''), {
         name: body.name ? String(body.name).slice(0, 80) : undefined,
-        silent: Boolean(body.silent),
+        // Тихий режим — только настоящий boolean из JSON: строка «false» не должна включать SILENT.
+        silent: body.silent === true,
+        build: false,
       });
       return sendJson(res, 200, { ok: true, room });
     } catch (err) {
@@ -472,14 +549,18 @@ async function handler(req, res) {
     }
   }
 
-  // /m/<dir>/ — протокол; /m/<dir>/transcript — расшифровка; /m/<dir>/<файл> — файл.
+  // /m/<dir> без слэша перенаправляем на /m/<dir>/ — иначе относительные ссылки
+  // протокола (кадры, расшифровка) разрезились бы мимо каталога встречи.
   const m = /^\/m\/([^/]+)(?:\/(.*))?$/.exec(path);
   if (req.method === 'GET' && m) {
     const dirName = m[1];
-    const rest = m[2] ?? '';
+    const rest = m[2] ?? null; // null — нет косой черты вовсе: /m/<dir> → редирект на /m/<dir>/
     // Каталог — только тот, что вернула meetings(): имена уже проходят шаблон встречи.
     const meet = meetings().find((x) => basename(x.dir) === dirName);
     if (!meet) return notFound(res);
+    if (rest === null) {
+      return send(res, 302, 'text/plain; charset=utf-8', 'Перенаправление…', `/m/${encodeURIComponent(dirName)}/`);
+    }
     if (rest === '' || rest === 'index.html') {
       return send(res, 200, 'text/html; charset=utf-8', meetingPage(meet));
     }
@@ -487,7 +568,7 @@ async function handler(req, res) {
       if (!existsSync(pathJoin(meet.dir, 'transcript.md'))) return notFound(res);
       return send(res, 200, 'text/html; charset=utf-8', transcriptPage(meet));
     }
-    if (!FILE_RE.test(rest) || rest.includes('..')) return notFound(res);
+    if (!FILE_RE.test(rest) || rest.includes('..') || FILE_DENY.some((re) => re.test(rest))) return notFound(res);
     const file = pathJoin(meet.dir, rest); // meet.dir — из out/, rest — по белому шаблону
     if (!existsSync(file) || !statSync(file).isFile()) return notFound(res);
     const mime = MIME[extname(rest).toLowerCase()];

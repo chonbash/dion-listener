@@ -3,6 +3,7 @@
 // Соглашение: тип — прошедшее время «домен.факт»; каждое событие несёт t — epoch ms по часам Node.
 export const EVENTS = {
   'meeting.joined': { description: 'гость вошёл в комнату', fields: { room: 'комната', guestName: 'имя гостя', title: 'название встречи в DION (необязательно)', silent: 'true в тихом режиме — без демонстрации экрана (необязательно, отсутствует в обычном режиме)' } },
+  'meeting.mode': { description: 'смена режима встречи (пишется при продолжении прерванной встречи, чтобы не повторять meeting.joined)', fields: { silent: 'true в тихом режиме — без демонстрации экрана (необязательно, отсутствует в обычном режиме)' } },
   'meeting.left': { description: 'гость покинул встречу', fields: { reason: 'причина: timeout | signal | …' } },
   'phrase.recognized': { description: 'фраза распознана asr', fields: { start: 'начало звука (epoch ms)', end: 'конец звука (epoch ms); по start и end говорящий сопоставляется с индикатором', text: 'текст фразы' } },
   'speaker.active': { description: 'участник говорил: интервал, пока в его плитке горела рамка говорящего green-frame (конец — по времени Node)', fields: { name: 'имя из индикатора', start: 'начало (epoch ms)', end: 'конец (epoch ms)' } },

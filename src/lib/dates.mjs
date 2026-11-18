@@ -8,8 +8,9 @@ const L = '(?<![\\p{L}\\p{N}])';
 const R = '(?![\\p{L}\\p{N}])';
 
 // Корни месяцев: индекс = номер месяца (0..11). «ма» обрабатывается отдельно (слишком короткое).
+// May — «ма», а не «май»: иначе дательный падеж «к 15 маю» не ловится (stem «май» к «маю» не подходит).
 const MONTH_STEMS = [
-  'январ', 'феврал', 'март', 'апрел', null, 'июн',
+  'январ', 'феврал', 'март', 'апрел', 'ма', 'июн',
   'июл', 'август', 'сентябр', 'октябр', 'ноябр', 'декабр',
 ];
 
@@ -55,14 +56,27 @@ function nextWeekday(base, targetIso) {
   return addDays(base, diff === 0 ? 7 : diff);
 }
 
+// Дата для «к/до/в <день недели>»: ближайший такой день СТРОГО после base (+7,
+// если base — сам этот день). Это правило, а не ошибка: срок «до пятницы»,
+// сказанный в пятницу, понимается как следующая пятница.
+
+// exists: true, если год-месяц-день — реальная календарная дата (31.02 → false).
+// Без проверки new Date перекатывает невалидную дату в соседний месяц.
+function isValidDay(year, month, day) {
+  if (!(day >= 1 && month >= 0 && month <= 11)) return { exists: false };
+  const d = new Date(year, month, day, 12);
+  return { exists: d.getMonth() === month && d.getDate() === day, date: d };
+}
+
 // Корень месяца по названию в тексте → 0..11, −1 если не найден.
 function monthIndex(word) {
   for (let i = 0; i < MONTH_STEMS.length; i++) {
     const stem = MONTH_STEMS[i];
     if (stem && new RegExp(`^${stem}[\\p{L}]*$`, 'u').test(word)) return i;
   }
-  // Май: короткое слово целиком («мая», «мае»), иначе «ма…» ловит мусор («маме»).
-  if (/^м[аы][яе]$|^мая$/.test(word)) return 4;
+  // Май: stem «ма» требует гласный после себя («мая», «маю», «мае»),
+  // иначе «ма…» ловит мусор («маме»).
+  if (/^м[аы][яеу]$/.test(word)) return 4;
   return -1;
 }
 
@@ -101,15 +115,19 @@ export function resolveDue(text, baseMs) {
   const base = Number.isFinite(baseMs) ? startOfDay(baseMs) : startOfDay(Date.now());
 
   // «до конца месяца», «к концу месяца» → последний день месяца base.
-  if (/конца?\s+месяца/u.test(t)) {
+  // Слова между («до конца этого месяца») допускаются.
+  if (/конц[ау]\s+(?:\p{L}+\s+)?месяца/u.test(t)) {
     return { date: new Date(base.getFullYear(), base.getMonth() + 1, 0, 12), approx: false };
   }
 
-  // «до конца недели», «к концу недели» → ближайшая пятница не раньше base;
-  // если base — суббота или воскресенье, то сам base.
-  if (/конца?\s+недели/u.test(t)) {
+  // «до конца недели», «к концу недели» → ближайшая пятница не раньше base:
+  // в пятницу — сама пятница (base), в субботу/воскресенье — сам base
+  // (правила, а не ошибка: остаток недели/выходные считать некуда).
+  // Слова между («до конца рабочей недели») допускаются.
+  if (/конц[ау]\s+(?:\p{L}+\s+)?недели/u.test(t)) {
     const dow = isoDay(base);
-    return { date: dow >= 6 ? new Date(base) : nextWeekday(base, 5), approx: false };
+    // Пятница — сама пятница; суббота/воскресенье — сам base; иначе ближайшая пятница.
+    return { date: dow >= 5 ? new Date(base) : nextWeekday(base, 5), approx: false };
   }
 
   // «послезавтра» (проверяется раньше «завтра»: содержит его как подстроку).
@@ -126,6 +144,8 @@ export function resolveDue(text, baseMs) {
     'u',
   ).exec(t);
   if (cherez) {
+    // Числительное не распознано («через двенадцать дней») — дату дать нельзя,
+    // но и остаток строки разбирать нечего: возвращаем null сразу.
     const n = cherez[1] === undefined || cherez[1] === '' ? 1 : parseCount(cherez[1]);
     if (n === null) return null;
     const days = cherez[2].startsWith('недел') ? 7 * n : n;
@@ -133,43 +153,65 @@ export function resolveDue(text, baseMs) {
   }
 
   // Явная дата.
+  // ISO «2026-12-15» — год обязателен; проверяется раньше короткого формата,
+  // иначе «2026-12» не матчится, а «26-12» читалось бы как день 26 месяц 12.
+  const iso = new RegExp(`${L}(20\\d{2})-(\\d{1,2})-(\\d{1,2})${R}`, 'u').exec(t);
+  if (iso) {
+    const year = Number(iso[1]);
+    const month = Number(iso[2]) - 1;
+    const found = isValidDay(year, month, Number(iso[3]));
+    if (!found.exists) return null;
+    let d = found.date;
+    if (d < base) d = new Date(year + 1, month, Number(iso[3]), 12);
+    return { date: d, approx: false };
+  }
   // «15.12», «15.12.2026» (разделители . / -) — ближайшая такая дата не раньше base; год из текста, если есть.
+  // Невалидная дата (31.02, 32.01) → null, а не перекат в соседний месяц.
   const dot = new RegExp(`${L}(\\d{1,2})[./-](\\d{1,2})(?:[./-](\\d{2,4}))?${R}`, 'u').exec(t);
   if (dot) {
     const day = Number(dot[1]);
     const month = Number(dot[2]) - 1;
-    if (day >= 1 && day <= 31 && month >= 0 && month <= 11) {
-      let year;
-      if (dot[3] !== undefined) {
-        year = Number(dot[3]);
-        if (year < 100) year += 2000;
-      }
-      let d = new Date(year ?? base.getFullYear(), month, day, 12);
+    let year;
+    if (dot[3] !== undefined) {
+      year = Number(dot[3]);
+      if (year < 100) year += 2000;
+    }
+    const y = year ?? base.getFullYear();
+    const found = isValidDay(y, month, day);
+    if (found.exists) {
+      let d = found.date;
       if (year === undefined && d < base) d = new Date(base.getFullYear() + 1, month, day, 12);
       return { date: d, approx: false };
     }
   }
   // «15 декабря», «1 января» — тот же принцип; месяц названием.
+  // Число и месяц в любой падежной форме: именительный («15 декабрь»… не встречается),
+  // родительный («15 мая»), дательный — «к 15 маю» (корни в MONTH_STEMS покрывают и его).
   const named = new RegExp(`${L}(\\d{1,2})\\s+([\\p{L}]+)`, 'u').exec(t);
   if (named) {
     const day = Number(named[1]);
     const month = monthIndex(named[2]);
-    if (day >= 1 && day <= 31 && month >= 0) {
+    if (month >= 0) {
       const year = new RegExp(`${L}(20\\d{2})${R}`, 'u').exec(t);
-      let d = new Date(year ? Number(year[1]) : base.getFullYear(), month, day, 12);
+      const y = year ? Number(year[1]) : base.getFullYear();
+      const found = isValidDay(y, month, day);
+      if (!found.exists) return null;
+      let d = found.date;
       if (!year && d < base) d = new Date(base.getFullYear() + 1, month, day, 12);
       return { date: d, approx: false };
     }
   }
 
   // День недели в любой форме («пятница», «к пятнице», «до среды», «в понедельник») →
-  // ближайший такой день СТРОГО после base; «следующ… <день>» → на неделю позже ближайшего.
+  // ближайший такой день СТРОГО после base (правило, см. комментарий у nextWeekday);
+  // «следующ… <день>» → на неделю позже ближайшего, но если base — сам этот день,
+  // то base + 7 (nextWeekday уже перескочил на неделю, второй раз прибавлять нельзя).
   const wd = weekdayWord(t);
   if (wd) {
     let d = nextWeekday(base, wd.idx + 1);
     // «следующий/следующей/следующую… <день>» перед названием дня → плюс неделя.
     const next = new RegExp(`${L}след[\\p{L}]*${R}[^\\p{L}]+${WEEKDAY_STEMS[wd.idx]}`, 'u').exec(t);
-    if (next && next.index < wd.pos) d = addDays(d, 7);
+    if (next && next.index < wd.pos && isoDay(base) !== wd.idx + 1) d = addDays(d, 7);
     return { date: d, approx: false };
   }
 
