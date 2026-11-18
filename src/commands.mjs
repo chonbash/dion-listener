@@ -4,7 +4,7 @@
 // Ошибка llm — model.error {role:'llm'} и command.rejected без повтора (AD-9).
 // Знает только про src/lib (AD-3). Запуски по одному: очередь промисов.
 import { parseManualTask } from './lib/tasks.mjs';
-import { reduce } from './lib/state.mjs';
+import { nextTaskId } from './lib/state.mjs';
 
 export function createCommands({ config, journal, log }) {
   // Очередь по одному: каждый следующий разбор ждёт окончания текущего.
@@ -47,13 +47,9 @@ export function createCommands({ config, journal, log }) {
       return;
     }
 
-    // id новой задачи: 'T' + следующий свободный номер по числу задач состояния,
-    // с проверкой уникальности против журнала (как в extractor, AD-11).
-    const state = reduce(journal.events());
-    const usedIds = new Set(state.tasks.keys());
-    let n = usedIds.size + 1;
-    while (usedIds.has(`T${n}`)) n += 1;
-    const id = `T${n}`;
+    // id новой задачи — по текущему журналу (nextTaskId), синхронно перед записью:
+    // за время ожидания llm журнал мог пополниться (AD-11: id не повторяются).
+    const id = nextTaskId(journal.events());
 
     journal.append('task.added', {
       id,

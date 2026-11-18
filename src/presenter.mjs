@@ -1,11 +1,13 @@
 // Показатель (src/presenter.mjs): подписан на command.recognized с show_tasks и
-// chronology (история 4.1, FR-12). Содержимое строит buildShow из свёртки журнала,
+// chronology (история 4.1, FR-12) и на task.added {origin:'manual'} (история 3.2, FR-9).
+// Содержимое строит buildShow из свёртки журнала,
 // рисует и включает демонстрацию через show из installShow; держит Показ 30 с.
 // Новая Команда при чужой демонстрации меняет содержимое без перезапуска (FR-12);
 // при занятом экране ответ ждёт до 60 с (show.deferred), затем command.rejected (FR-13).
 // Знает только про src/lib (AD-3): show и buildShow передаёт listen.mjs.
 // Команды обрабатываются по одной; новая команда, пришедшая во время ожидания чужой
-// демонстрации, заменяет ожидающую. Ошибки не роняют обработчик — только лог.
+// демонстрации, заменяет ожидающую. Остановка по таймеру 30 с идёт через ту же очередь.
+// Ошибки не роняют обработчик — только лог.
 import { reduce } from './lib/state.mjs';
 
 const SHOW_SECONDS = 30; // сколько секунд держать Показ (FR-12)
@@ -14,12 +16,18 @@ const DEFER_POLL_MS = 1000; // как часто проверять экран �
 
 export function createPresenter({ journal, log, show, buildShow }) {
   let stopped = false; // выход: обработку и таймеры больше не заводим
-  let queue = Promise.resolve(); // очередь: команды обрабатываются по одной
+  let queue = Promise.resolve(); // очередь: команды и остановки обрабатываются по одной
   let pending = null; // команда, ждущая освобождения чужого экрана
   let showTimer = null; // таймер 30 с текущего Показа
+  let manualCommand = null; // последняя command.recognized с add_task (её phraseT для FR-9)
 
   journal.subscribe('command.recognized', (ev) => {
-    if (ev.action !== 'show_tasks' && ev.action !== 'chronology') return; // add_task — не сюда
+    if (ev.action === 'add_task') {
+      // FR-9: запоминаем команду ручной задачи — её phraseT нужен подписке на task.added.
+      manualCommand = { phraseT: ev.phraseT ?? null };
+      return;
+    }
+    if (ev.action !== 'show_tasks' && ev.action !== 'chronology') return;
     if (stopped) return;
     // Ожидание чужой демонстрации: новая команда заменяет ожидающую (старая не обрабатывается).
     if (pending) {
@@ -39,6 +47,17 @@ export function createPresenter({ journal, log, show, buildShow }) {
     });
   });
 
+  // FR-9: ручная задача добавлена — показать Список задач: Показ идёт — перерисовать,
+  // иначе включить. phraseT — из последней команды add_task, если она была; иначе null.
+  journal.subscribe('task.added', (ev) => {
+    if (ev.origin !== 'manual') return;
+    if (stopped) return;
+    const phraseT = manualCommand ? manualCommand.phraseT : null;
+    queue = queue.then(() => handleShow({ action: 'show_tasks', phraseT, text: '' })).catch((err) => {
+      log(`ошибка обработки Показа задач (FR-9): ${err.message}`);
+    });
+  });
+
   // Задержка от конца фразы с командой до Показа (NFR-2): фраза ищется в состоянии по
   // phraseT; нет фразы или конца — null.
   function latencyFrom(phraseT) {
@@ -51,20 +70,33 @@ export function createPresenter({ journal, log, show, buildShow }) {
     if (showTimer !== null) clearTimeout(showTimer);
     showTimer = setTimeout(() => {
       showTimer = null;
-      stopShow('timeout');
+      // Остановка — через ту же очередь, что и команды: новая команда не вклинится
+      // между кликом остановки и его завершением.
+      queue = queue.then(() => stopShow('timeout')).catch((err) => {
+        log(`ошибка остановки Показа по таймеру: ${err.message}`);
+      });
     }, SHOW_SECONDS * 1000);
   }
 
   // Выключить Показ и записать причину (timeout — по таймеру 30 с, exit — при выходе).
-  function stopShow(reason) {
+  // show.stopped пишется только когда демонстрация действительно выключена.
+  async function stopShow(reason) {
     if (showTimer !== null) {
       clearTimeout(showTimer);
       showTimer = null;
     }
-    show.stop()
-      .then((ok) => log(ok ? `Показ выключен (${reason})` : `Показ не выключился (${reason})`))
-      .catch((err) => log(`show.stop: ${err.message}`));
-    journal.append('show.stopped', { reason });
+    let ok = false;
+    try {
+      ok = await show.stop();
+    } catch (err) {
+      log(`show.stop: ${err.message}`);
+    }
+    if (ok) {
+      journal.append('show.stopped', { reason });
+      log(`Показ выключен (${reason})`);
+    } else {
+      log('Показ не выключился');
+    }
   }
 
   // Одна команда Показа: нарисовать содержимое и включить демонстрацию (или
@@ -168,7 +200,8 @@ export function createPresenter({ journal, log, show, buildShow }) {
   }
 
   return {
-    // Выход: отменить таймеры и ожидание; идущий Показ выключить с причиной exit.
+    // Выход: отменить таймеры и ожидание; идущий Показ выключить с причиной exit
+    // и дождаться остановки демонстрации (через общую очередь, после всех обработок).
     async stop() {
       stopped = true;
       if (pending) {
@@ -179,11 +212,16 @@ export function createPresenter({ journal, log, show, buildShow }) {
         clearTimeout(showTimer);
         showTimer = null;
       }
-      try {
-        if (await show.isSharing()) stopShow('exit');
-      } catch (err) {
-        log(`ошибка при остановке Показа: ${err.message}`);
-      }
+      queue = queue
+        .then(async () => {
+          try {
+            if (await show.isSharing()) await stopShow('exit');
+          } catch (err) {
+            log(`ошибка при остановке Показа: ${err.message}`);
+          }
+        })
+        .catch(() => {});
+      await queue;
     },
   };
 }
