@@ -923,6 +923,10 @@ export async function installShow(handle, log = () => {}, dir = null) {
 export async function installChat(handle, guestName, onMessage, log = () => {}) {
   const { page } = handle;
   const CHAT_MAX_CHARS = 1500; // длиннее — режем по строкам на несколько сообщений
+  // Чат недоступен в комнате (кнопка «Чат» отключена или клики по ней не удались):
+  // лог один раз, периодическая проверка ensureOpen — раз в 120 с, send() — сразу false.
+  let chatUnavailable = false;
+  let failedClicks = 0; // клики по кнопке «Чат», после которых поле ввода не появилось
 
   await page.exposeFunction('__dionChat', ({ author, text }) => {
     // Свое сообщение пришло бы и в ленту — на всякий случай не передаём наружу.
@@ -930,15 +934,43 @@ export async function installChat(handle, guestName, onMessage, log = () => {}) 
     onMessage({ author, text });
   });
 
+  // Пометить чат недоступным: лог ровно один раз; дальше ensureOpen — false без кликов.
+  // Вызывается из первой ensureOpen ещё до создания keepOpen — там slowDownKeepOpen no-op.
+  function markChatUnavailable() {
+    if (chatUnavailable) return;
+    chatUnavailable = true;
+    log('чат недоступен в этой комнате (возможно, отключён организатором)');
+    slowDownKeepOpen();
+  }
+
   // Чат открыт, если видно поле ввода; иначе клик по кнопке «Чат» и ждать поле до 5 с.
+  // Кнопка отключена (disabled/aria-disabled) или два клика подряд не привели полю
+  // ввода в видимость — чат недоступен в комнате: лог один раз, дальше send() сразу false.
   async function ensureOpen() {
+    if (chatUnavailable) return false;
     const input = page.locator('[data-testid="chats_input_text"]').first();
-    if (await input.isVisible().catch(() => false)) return true;
-    await page.locator('button[aria-label="Чат"]').first().click({ timeout: 3000 })
+    if (await input.isVisible().catch(() => false)) {
+      failedClicks = 0; // чат открывается — счётчик неудачных кликов обнуляем
+      return true;
+    }
+    const chatBtn = page.locator('button[aria-label="Чат"]').first();
+    // Гость без прав на чат: кнопка есть, но отключена (DION ставит disabled/aria-disabled).
+    const disabled = await chatBtn
+      .evaluate((el) => el.disabled || el.getAttribute('aria-disabled') === 'true')
+      .catch(() => false);
+    if (disabled) {
+      markChatUnavailable();
+      return false;
+    }
+    await chatBtn.click({ timeout: 3000 })
       .catch((e) => log(`chat: клик по кнопке «Чат» не удался: ${e.message}`));
     await input.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
     const ok = await input.isVisible().catch(() => false);
-    if (!ok) log('chat: поле ввода чата не появилось');
+    if (!ok) {
+      failedClicks += 1;
+      if (failedClicks >= 2) markChatUnavailable();
+      else log('chat: поле ввода чата не появилось');
+    }
     return ok;
   }
 
@@ -1006,11 +1038,22 @@ export async function installChat(handle, guestName, onMessage, log = () => {}) 
   if (!started) log('installChat: опрос чата не запущен');
 
   // Раз в 15 с Node сам открывает чат: лента существует в DOM только при открытой
-  // панели, а участник мог закрыть её после установки. Под uiLock: во время отправки
-  // и Показа не трогать панель.
-  const keepOpen = setInterval(() => {
+  // панели, а участник мог закрыть её после установки. Чат недоступен — раз в 120 с
+  // (дешёвая проверка без кликов: вдруг организатор включил чат в середине встречи).
+  // Под uiLock: во время отправки и Показа не трогать панель.
+  let keepOpen = setInterval(() => {
     uiLock(page, () => ensureOpen()).catch(() => {});
   }, 15000);
+
+  // Перейти на редкий опрос после того, как чат признан недоступным (из ensureOpen).
+  function slowDownKeepOpen() {
+    if (!keepOpen) return; // чат оказался недоступен до создания интервала — переходит первый
+    clearInterval(keepOpen);
+    keepOpen = setInterval(() => {
+      chatUnavailable = false; // одна проверка: disabled/клики ещё раз
+      uiLock(page, () => ensureOpen()).catch(() => {});
+    }, 120000);
+  }
 
   // Набрать один текст в поле и отправить: клик по полю, строки через insertText,
   // между строками Shift+Enter, клик по кнопке отправки (timeout 3000).
@@ -1049,6 +1092,10 @@ export async function installChat(handle, guestName, onMessage, log = () => {}) 
   // части и отправить каждую, дождавшись доставки.
   async function sendLocked(text) {
     try {
+      if (chatUnavailable) {
+        log('chat.send: чат недоступен в этой комнате');
+        return false;
+      }
       const parts = [];
       let current = '';
       for (const line of String(text ?? '').split('\n')) {
