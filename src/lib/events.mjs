@@ -19,6 +19,8 @@ export const EVENTS = {
   'show.started': { description: 'Показ включён или его содержимое заменено', fields: { action: 'show_tasks | chronology', phraseT: 't события phrase.recognized', latencyMs: 'задержка от команды до показа, мс (необязательно)', file: 'имя файла кадра в каталоге встречи (необязательно)' } },
   'show.stopped': { description: 'Показ выключен', fields: { reason: 'причина: command | …' } },
   'show.deferred': { description: 'экран занят другим участником, ответ ждёт', fields: { action: 'show_tasks | chronology', phraseT: 't события phrase.recognized' } },
+  'chat.received': { description: 'сообщение получено из чата встречи (Эпик 6)', fields: { author: 'автор сообщения', text: 'текст сообщения' } },
+  'chat.sent': { description: 'ответ отправлен в чат встречи (Эпик 6)', fields: { text: 'текст ответа', kind: 'tasks | chronology | task_added | rejected | summary' } },
   'model.error': { description: 'сбой вызова модели (AD-9)', fields: { role: 'llm | asr', message: 'текст ошибки' } },
 };
 

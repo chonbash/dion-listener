@@ -88,6 +88,34 @@ export function parseAction(rest) {
   return { action: null };
 }
 
+// Команда из чата (Эпик 6, история 6.2): сообщение начинается с «@друг» или «друг»
+// (без регистра и ё), дальше — знак препинания или пробел; остаток разбирается
+// parseAction, как часть фразы после Активатора. Текст add_task — после слова
+// «задачу/задача» в остатке. Не начинается с префикса — null; префикс есть, действия
+// нет — { action: null } (пустое действие в чате не отклоняем: там нет ожидания второй фразы).
+// Граница слова после кириллицы в JS-регэкспе не работает (\b считает кириллицу не-словами),
+// поэтому конец префикса — «не буква и не цифра» или конец строки: «други» не проходит.
+const CHAT_PREFIX_RE = /^@?\s*друг(?![a-zа-я0-9])/iu;
+
+export function parseChatCommand(text) {
+  const raw = String(text ?? '').trim();
+  const m = CHAT_PREFIX_RE.exec(raw);
+  if (!m) return null;
+  const rest = raw.slice(m[0].length).trim();
+  const result = parseAction(rest);
+  if (!result.action || result.action === 'empty' || result.action === null) {
+    return { action: null, text: '' };
+  }
+  if (result.action === 'add_task') {
+    // Текст задачи — остаток после слова «задач…»; до него — только префикс,
+    // поэтому поиск с нуля безопасен. Пустой остаток — действия нет.
+    const taskText = parseAddTaskText(rest);
+    if (!taskText) return { action: null, text: '' };
+    return { action: 'add_task', text: taskText };
+  }
+  return { action: result.action, text: rest };
+}
+
 // Текст задачи из исходной фразы: остаток после первого вхождения «задача/задачу/…»,
 // начинающегося после Активатора (Активатор и слова-паразиты в начале пропускаются),
 // с обрезкой ведущих «:.,- » и пробелов.

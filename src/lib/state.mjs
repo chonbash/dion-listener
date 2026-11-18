@@ -128,6 +128,9 @@ export function reduce(events) {
       case 'show.started':
       case 'show.stopped':
       case 'show.deferred':
+      // Чат встречи (Эпик 6): ответы бота и сообщения участников — тоже журнал команд.
+      case 'chat.sent':
+      case 'chat.received':
         state.commands.push(ev);
         break;
 

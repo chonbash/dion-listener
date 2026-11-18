@@ -135,6 +135,71 @@ export function buildShow(state, action) {
   };
 }
 
+// Чат встречи (Эпик 6): состояние → обычный текст ответа в чат (без Markdown:
+// в ленте DION он не рисуется). Чистая функция: kind — тип ответа, extra —
+// дополнительные данные ({task} для task_added, {reason} для rejected).
+export function buildChatText(state, kind, extra = {}) {
+  // Строка задачи: «N. Суть — Ответственный — срок»; срок — краткая дата или исходная формулировка.
+  const taskLine = (task, i) => {
+    const date = dueDate(state, task);
+    const due = date ? formatShort(date) : task.due;
+    return `${i + 1}. ${upperFirst(task.text)} — ${task.owner} — ${due}`;
+  };
+  // Блок «Задачи:» — общий для tasks и summary; пустой список — «Задач пока нет.»
+  const taskBlock = () => {
+    const tasks = [...state.tasks.values()];
+    const lines = ['Задачи:'];
+    if (!tasks.length) {
+      lines.push('Задач пока нет.');
+      return lines;
+    }
+    tasks.forEach((task, i) => {
+      const mark = task.origin === 'manual' ? ' (ручная)' : '';
+      lines.push(`${taskLine(task, i)}${mark}`);
+    });
+    return lines;
+  };
+  // Блок «Решения:» — хайлайты маркерами; пустой — блок не выводится вовсе.
+  const decisionBlock = () => {
+    if (!state.highlights.length) return [];
+    return ['Решения:', ...state.highlights.map((h) => `• ${h.text}`)];
+  };
+
+  switch (kind) {
+    case 'tasks':
+      return [...taskBlock(), ...decisionBlock()].join('\n');
+    case 'chronology': {
+      const topicLine = state.topics.length
+        ? `Темы: ${state.topics.map((t) => t.title).join('; ')}`
+        : 'Темы: пока нет';
+      return [
+        `Цель: ${state.goal || 'не определена'}`,
+        topicLine,
+        ...decisionBlock(),
+      ].join('\n');
+    }
+    case 'task_added': {
+      // Задача из события task.added/task.extracted; нумерация — её позиция в списке.
+      const task = extra.task ?? {};
+      const tasks = [...state.tasks.values()];
+      const index = Math.max(0, tasks.findIndex((t) => t.id === task.id));
+      return `Добавил: ${taskLine({ ...task, text: upperFirst(task.text ?? ''), owner: task.owner ?? 'не указан', due: task.due ?? 'не указан' }, index)}`;
+    }
+    case 'rejected':
+      return `Не выполнил команду: ${extra.reason ?? ''}`;
+    case 'summary':
+      return [
+        'Итоги встречи',
+        `Цель: ${state.goal || 'не определена'}`,
+        ...taskBlock(),
+        ...decisionBlock(),
+        'Протокол сохранён.',
+      ].join('\n');
+    default:
+      return '';
+  }
+}
+
 // protocol.md: цель, задачи, хронология, журнал команд, сбои моделей. Только Markdown (FR-15).
 function renderProtocol(state) {
   const started = state.joinedAt ?? state.phrases[0]?.start ?? null;
@@ -215,6 +280,13 @@ function renderProtocol(state) {
         lines.push(`- ${time} — Показ выключен`);
       } else if (ev.type === 'show.deferred') {
         lines.push(`- ${time} — экран занят другим участником, ответ ждёт`);
+      } else if (ev.type === 'chat.sent') {
+        // Ответ в чат (Эпик 6): текст не повторяем — он в событии журнала.
+        lines.push(`- ${time} — ответ в чат (${ev.kind ?? ''})`);
+      } else if (ev.type === 'chat.received') {
+        // Сообщение из чата: выводим все chat.received (часть 2 решит, что из них команды).
+        const text = String(ev.text ?? '').replace(/\r?\n/g, ' ');
+        lines.push(`- ${time} — в чате от ${ev.author ?? '—'}: «${text}»`);
       } else {
         const text = cell(ev.text ?? '');
         if (ev.type === 'command.recognized') {
@@ -293,6 +365,8 @@ export function createRender({ journal, dir, log }) {
     'show.started',
     'show.stopped',
     'show.deferred',
+    'chat.sent',
+    'chat.received',
     'meeting.joined',
     'meeting.left',
     'model.error',

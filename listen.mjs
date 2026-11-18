@@ -4,7 +4,7 @@
 import { mkdirSync } from 'node:fs';
 import { config, resolveMeetingDir } from './src/lib/config.mjs';
 import { createJournal } from './src/lib/journal.mjs';
-import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, startParticipantWatch, getMeetingTitle, installShow, JoinFailed } from './src/browser.mjs';
+import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, startParticipantWatch, getMeetingTitle, installShow, installChat, JoinFailed } from './src/browser.mjs';
 import { createSegmenter } from './src/segmenter.mjs';
 import { createTranscriber } from './src/transcriber.mjs';
 import { createSpeaker } from './src/speaker.mjs';
@@ -12,8 +12,9 @@ import { createExtractor } from './src/extractor.mjs';
 import { createChronicler } from './src/chronicler.mjs';
 import { createActivator } from './src/activator.mjs';
 import { createCommands } from './src/commands.mjs';
-import { createRender, buildShow } from './src/render.mjs';
+import { createRender, buildShow, buildChatText } from './src/render.mjs';
 import { createPresenter } from './src/presenter.mjs';
+import { createChatter } from './src/chatter.mjs';
 
 const log = (msg) => console.log(`[listener] ${msg}`);
 // Подробный лог сегментации — по флагу окружения (гудит только в отладке).
@@ -148,6 +149,7 @@ let handle = null;
 let seg = null; // создаётся после входа; отдаёт незаконченную фразу при выходе
 let flushSpeakers = null; // создаётся после входа; закрывает открытые интервалы green-frame
 let presenter = null; // создаётся после входа; выключает Показ при выходе
+let chatter = null; // создаётся после входа; шлёт ответы и итог в чат
 let stopping = false; // выход начат: колбэки захвата больше ничего не пишут
 let shutdownPromise = null;
 function shutdown(reason) {
@@ -161,7 +163,13 @@ function shutdown(reason) {
       if (handle) await leaveMeeting(handle);
     };
     const draining = (async () => {
-      // Показ гасим первым и не дольше 6 с: он работает через браузер, который закроем в конце.
+      // Итог в чат — ПЕРВЫМ действием (сразу после stopping=true, до гашения Показа):
+      // чат жив, пока не закрыт браузер, а поздние события в журнал после seal не
+      // пишутся; колбэк чтения чата при stopping уже ничего не пишет — это нормально.
+      if (chatter) {
+        await chatter.summary().catch((err) => log(`chatter.summary: ${err.message}`));
+      }
+      // Показ гасим следующим и не дольше 6 с: он работает через браузер, который закроем в конце.
       if (presenter) {
         await Promise.race([
           presenter.stop(),
@@ -274,6 +282,26 @@ try {
     } catch (err) {
       log(`не удалось установить показ: ${err.message}`);
     }
+  }
+
+  // Чат встречи (Эпик 6, история 6.2): сообщения участников → chat.received; ответы на
+  // команды и итог при выходе — chatter. В тихом режиме чат тоже ставится: команды
+  // «друг, добавь задачу» из чата работают, chatter при этом молчит.
+  // Не удалось установить — встреча продолжается без чата.
+  try {
+    const chat = await installChat(handle, config.GUEST_NAME, (m) => {
+      if (!stopping) journal.append('chat.received', m);
+    }, (msg) => console.log(`[chat] ${msg}`));
+    chatter = createChatter({
+      journal,
+      log: (msg) => console.log(`[chatter] ${msg}`),
+      chat,
+      buildChatText,
+      silent: config.SILENT,
+      silentSummary: config.SILENT_SUMMARY,
+    });
+  } catch (err) {
+    log(`не удалось установить чат: ${err.message}`);
   }
 
   // Индикатор говорящего DION (рамка green-frame): интервалы речи → speaker.active.
