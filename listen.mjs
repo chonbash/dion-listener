@@ -233,7 +233,10 @@ try {
 } catch (err) {
   if (err instanceof JoinFailed) {
     log(`ВХОД НЕ УДАЛСЯ: ${err.message}`);
-    console.error(joinFailedMessage(err.message, meetingDir));
+    // Скриншоты входа joinMeeting пишет в config.meetingDir (src/browser.mjs), а не в
+    // meetingDir: при продолжении прерванной встречи это разные каталоги — указываем
+    // на фактический каталог скриншотов (замечание ревью PR #6).
+    console.error(joinFailedMessage(err.message, config.meetingDir));
     process.exit(2);
   }
   throw err;
