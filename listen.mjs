@@ -16,6 +16,14 @@ import { createRender, buildShow, buildChatText } from './src/render.mjs';
 import { createPresenter } from './src/presenter.mjs';
 import { createChatter } from './src/chatter.mjs';
 
+// Продолжение прерванной встречи (AD-2) или новый каталог. Каталог и отладочный лог
+// создаются до первого log(): log пишет в debug, и он должен быть готов к первой строке.
+const meetingDir = resolveMeetingDir(config);
+
+// Отладочный вывод (issue #4): DEBUG_LOG=1 — человекочитаемый debug.log в каталоге встречи.
+// Пишет события журнала и строки модулей, которые обычно видны только в консоли.
+const debug = config.DEBUG_LOG ? createDebugLog(meetingDir) : null;
+
 const log = (msg) => {
   console.log(`[listener] ${msg}`);
   debug?.append('listener', msg);
@@ -38,13 +46,8 @@ if (config.roomUrlError) {
 // Тихий режим: только слушает, на команды экраном не отвечает.
 if (config.SILENT) log('тихий режим: только слушаю, на команды экраном не отвечаю');
 
-// Отладочный вывод (issue #4): DEBUG_LOG=1 — человекочитаемый debug.log в каталоге встречи.
-// Пишет события журнала и строки модулей, которые обычно видны только в консоли.
-const debug = config.DEBUG_LOG ? createDebugLog(meetingDir) : null;
 if (debug) log('отладочный вывод включён: debug.log в каталоге встречи');
 
-// Продолжение прерванной встречи (AD-2) или новый каталог.
-const meetingDir = resolveMeetingDir(config);
 const resumed = meetingDir !== config.meetingDir;
 mkdirSync(meetingDir, { recursive: true });
 log(`каталог встречи: ${meetingDir}`);
