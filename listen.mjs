@@ -22,9 +22,19 @@ const segLog = process.env.SEGMENT_LOG === '1'
   ? (msg) => console.log(`[segmenter] ${msg}`)
   : null;
 
-// Ссылка комнаты не парсится — выходить до запуска браузера.
+// Сообщение о неудачном входе (код выхода 2, issue #2): что случилось и куда смотреть
+// на причину. Пишется в стандартный поток ошибок: это ошибка, а не рабочий лог.
+// dir — каталог встречи со скриншотами (контейнер монтирует его в /out — см. README).
+function joinFailedMessage(reason, dir) {
+  return `[ошибка] вход не удался: ${reason}. Причины смотри по скриншотам входа в каталоге встречи: ${dir}`;
+}
+
+// Ссылка комнаты не парсится — выходить до запуска браузера. Скриншотов входа нет —
+// указываем на каталог новой встречи (в нём ничего не появилось), код выхода прежний — 2.
 if (config.roomUrlError) {
   log(`ВХОД НЕ УДАЛСЯ: неверная ссылка ${config.ROOM_URL} (${config.roomUrlError})`);
+  console.error(joinFailedMessage(
+    `неверная ссылка ${config.ROOM_URL}: ${config.roomUrlError}`, config.meetingDir));
   process.exit(2);
 }
 
@@ -223,6 +233,10 @@ try {
 } catch (err) {
   if (err instanceof JoinFailed) {
     log(`ВХОД НЕ УДАЛСЯ: ${err.message}`);
+    // Скриншоты входа joinMeeting пишет в config.meetingDir (src/browser.mjs), а не в
+    // meetingDir: при продолжении прерванной встречи это разные каталоги — указываем
+    // на фактический каталог скриншотов (замечание ревью PR #6).
+    console.error(joinFailedMessage(err.message, config.meetingDir));
     process.exit(2);
   }
   throw err;
