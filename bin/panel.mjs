@@ -473,9 +473,9 @@ function readJson(req) {
 }
 
 // Белые списки путей: каталог — только из meetings(), файл — по шаблону.
-// Файлы журнала и служебные файлы встречи наружу не отдаём (events.jsonl, *.tmp и прочее).
+// Файлы журнала и служебные файлы встречи наружу не отдаём (events.jsonl, debug.log, *.tmp и прочее).
 const FILE_RE = /^[\w.-]+$/;
-const FILE_DENY = [/^events\.jsonl$/i, /\.tmp$/i, /^\./];
+const FILE_DENY = [/^events\.jsonl$/i, /^debug\.log$/i, /\.tmp$/i, /^\./];
 const MIME = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',

@@ -3,7 +3,7 @@
 // Запуск только через Docker: путь /out задаётся OUT_ROOT (по умолчанию /out).
 import { mkdirSync } from 'node:fs';
 import { config, resolveMeetingDir } from './src/lib/config.mjs';
-import { createJournal } from './src/lib/journal.mjs';
+import { createJournal, createDebugLog } from './src/lib/journal.mjs';
 import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, startParticipantWatch, getMeetingTitle, installShow, installChat, JoinFailed } from './src/browser.mjs';
 import { createSegmenter } from './src/segmenter.mjs';
 import { createTranscriber } from './src/transcriber.mjs';
@@ -16,10 +16,25 @@ import { createRender, buildShow, buildChatText } from './src/render.mjs';
 import { createPresenter } from './src/presenter.mjs';
 import { createChatter } from './src/chatter.mjs';
 
-const log = (msg) => console.log(`[listener] ${msg}`);
+// Продолжение прерванной встречи (AD-2) или новый каталог. Каталог и отладочный лог
+// создаются до первого log(): log пишет в debug, и он должен быть готов к первой строке.
+const meetingDir = resolveMeetingDir(config);
+
+// Отладочный вывод (issue #4): DEBUG_LOG=1 — человекочитаемый debug.log в каталоге встречи.
+// Пишет события журнала и строки модулей, которые обычно видны только в консоли.
+const debug = config.DEBUG_LOG ? createDebugLog(meetingDir) : null;
+
+const log = (msg) => {
+  console.log(`[listener] ${msg}`);
+  debug?.append('listener', msg);
+};
 // Подробный лог сегментации — по флагу окружения (гудит только в отладке).
+// С DEBUG_LOG строки дублируются в debug.log каталога встречи (issue #4).
 const segLog = process.env.SEGMENT_LOG === '1'
-  ? (msg) => console.log(`[segmenter] ${msg}`)
+  ? (msg) => {
+      console.log(`[segmenter] ${msg}`);
+      debug?.append('segmenter', msg);
+    }
   : null;
 
 // Ссылка комнаты не парсится — выходить до запуска браузера.
@@ -31,13 +46,13 @@ if (config.roomUrlError) {
 // Тихий режим: только слушает, на команды экраном не отвечает.
 if (config.SILENT) log('тихий режим: только слушаю, на команды экраном не отвечаю');
 
-// Продолжение прерванной встречи (AD-2) или новый каталог.
-const meetingDir = resolveMeetingDir(config);
+if (debug) log('отладочный вывод включён: debug.log в каталоге встречи');
+
 const resumed = meetingDir !== config.meetingDir;
 mkdirSync(meetingDir, { recursive: true });
 log(`каталог встречи: ${meetingDir}`);
 log(resumed ? 'продолжаю прерванную встречу' : 'новая встреча');
-const journal = createJournal(meetingDir);
+const journal = createJournal(meetingDir, { debug });
 const transcriber = createTranscriber({
   config,
   journal,

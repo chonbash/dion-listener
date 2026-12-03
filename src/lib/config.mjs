@@ -43,6 +43,9 @@ export const config = {
   SILENT: ['1', 'true'].includes(String(process.env.SILENT ?? '').trim().toLowerCase()),
   // Итог встречи в чат при выходе из тихого режима (по умолчанию false — в тишине молчит).
   SILENT_SUMMARY: ['1', 'true'].includes(String(process.env.SILENT_SUMMARY ?? '').trim().toLowerCase()),
+  // Отладочный вывод (issue #4): '1' или 'true' (без регистра) — в каталог встречи
+  // пишется debug.log; по умолчанию false — файла нет. Формат events.jsonl не затрагивает.
+  DEBUG_LOG: ['1', 'true'].includes(String(process.env.DEBUG_LOG ?? '').trim().toLowerCase()),
   OUT_ROOT,
   room,
   // Текст ошибки парсинга ROOM_URL (null, если ссылка корректна).
