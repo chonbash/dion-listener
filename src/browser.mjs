@@ -316,6 +316,46 @@ export async function startParticipantWatch(handle, onCount, log = () => {}) {
   }
 }
 
+// Имя участника, показывающего экран (история 7.4, FR-13). Когда демонстрацию
+// показывает другой, кнопка бота — #btn-screensharing-disabled; DION нигде в панели
+// не подписывает показывающего, и проверка 7.0 (владение демонстрацией) это не
+// подтверждала. Имя ищем в подписи самого отключённого состояния: поднимаемся от
+// кнопки до 4 предков и берём короткий текст без чисел (подпись вида «Показывает Пётр»)
+// с «показыва…», не «пока…/не показывает» (отказ боту) и не имя самого бота.
+// Ничего не нашли — null: отказ остаётся с безымянной формулировкой FR-13.
+export async function getPresenterName(handle, guestName, log = () => {}) {
+  try {
+    const name = await handle.page.evaluate((guest) => {
+      const btn = document.querySelector('#btn-screensharing-disabled');
+      if (!btn) return null;
+      let node = btn.parentElement;
+      for (let depth = 0; node && depth < 4; depth++) {
+        const texts = [...node.querySelectorAll('*')]
+          .map((el) => (el.innerText || '').trim().replace(/\s+/g, ' '))
+          .filter((t) => t && t.length <= 60 && !/\d/.test(t));
+        for (const text of texts) {
+          const lower = text.toLowerCase();
+          if (!lower.includes('показыва') || lower.includes('покажет') || lower.includes('не показывает')) continue;
+          if (guest && lower.includes(guest.toLowerCase())) continue;
+          const name = text
+            .replace(/^(экран|демонстрация)?\s*(сейчас\s*)?(показывает|показывает\s+экран|демонстрирует)\s+/i, '')
+            .replace(/^(показывает|демонстрирует)\s+/i, '')
+            .replace(/[.!?…,:;]+$/g, '')
+            .trim();
+          if (name && name.length <= 40) return name;
+        }
+        node = node.parentElement;
+      }
+      return null;
+    }, guestName);
+    if (name) log(`имя показывающего: ${name}`);
+    return name;
+  } catch (err) {
+    log(`getPresenterName: ${err.message}`);
+    return null;
+  }
+}
+
 // Название встречи в DION: только текст рядом с логотипом в шапке — элемент
 // data-testid="action-copy-link" или его соседи (родитель/соседние элементы).
 // Тексты берёт по одному с отдельных элементов: innerText родителя целиком — это каша
@@ -405,6 +445,11 @@ export async function unmuteMicrophone(handle, log) {
 // content — {sections: [{title, items: [{text, meta}]}]} из buildShow (src/render.mjs).
 // dir — каталог встречи: в него saveSnapshot пишет кадры Показа (PNG).
 // Ошибки Playwright — лог и false.
+// Этапы отказа start (Q-3): no_button — кнопка запуска не видна; click_failed —
+// ни один клик не удался; no_confirm — хотя бы один клик прошёл, но
+// #btn-screensharing-on не появилась за 5 с; error — прочее исключение Playwright.
+// presenter перекладывает код этапа в command.rejected {stage}; сам start ничего
+// в журнал не пишет.
 export async function installShow(handle, log = () => {}, dir = null) {
   const { page } = handle;
   const CLICK_TIMEOUT = 3000; // мс, таймаут кликов по кнопкам демонстрации
@@ -420,6 +465,11 @@ export async function installShow(handle, log = () => {}, dir = null) {
     const ctx = canvas.getContext('2d');
     let last = null; // последнее содержимое для перерисовки по таймеру
 
+    // Ниже — чистые константы и функции раскладки: без обращения к page и
+    // внешним переменным (wrapText и itemHeight используют ctx). Стенд
+    // tools/eval-canvas-layout.mjs их не вырезает: ставит настоящий installShow
+    // на локальной странице и меряет фактические строки, отрисованные
+    // __showDraw (перехват fillText).
     // Базовые размеры кадра (px): масштабируются вместе при нехватке высоты.
     const PAD = 120; // поля кадра со всех сторон
     const BASE_TITLE = 88; // заголовок секции (жирный)
@@ -431,6 +481,13 @@ export async function installShow(handle, log = () => {}, dir = null) {
     // секции в макете пустой, а промежуток между секциями добавляет pack.
     const GAP_SECTION = 1;
     const TAIL_H = 24; // отступ линии под заголовком до первого item (не масштабируется)
+    // Общий кадр (история 7.2): компактные параметры — меньшие отступы и шрифт
+    // основного текста 36px (scale .5) фиксирован, масштаб не уменьшается.
+    const COMMON_TEXT = 36;
+    // в compact (commonLayout) отступ между items равен 0: образец 12 задач +
+    // 3 хайлайта + хронология влезает в 1200px только при межстрочном 45px
+    const COMMON_GAP_ITEM = 0;
+    const COMMON_GAP_SECTION = 12; // отступ между секциями (px, не масштабируется)
     const BG = '#111314';
     const FG = '#f9fafb';
     const META_ALPHA = 0.6; // прозрачность meta
@@ -457,15 +514,19 @@ export async function installShow(handle, log = () => {}, dir = null) {
 
     // Высота одного item при масштабе scale: перенесённый текст плюс meta (если есть)
     // плюс отступ после item. Шрифт для measureText выставляет сама.
-    const itemHeight = (item, scale, colsWidth) => {
-      const lineH = BASE_TEXT * scale * LINE_H;
-      ctx.font = `${BASE_TEXT * scale}px sans-serif`;
+    // Параметры компактной строки (gapItem/textSize/metaSize) задаёт общий кадр
+    // (commonLayout); прежние вызовы без них — прежнее поведение с GAP_ITEM.
+    const itemHeight = (item, scale, colsWidth, opts = {}) => {
+      const textSize = opts.textSize ?? BASE_TEXT * scale;
+      const lineH = textSize * LINE_H;
+      ctx.font = `${textSize}px sans-serif`;
       let h = wrapText(item.text, colsWidth).length * lineH;
       if (item.meta) {
-        ctx.font = `${BASE_META * scale}px sans-serif`;
-        h += wrapText(item.meta, colsWidth).length * BASE_META * scale * LINE_H;
+        const metaSize = opts.metaSize ?? BASE_META * scale;
+        ctx.font = `${metaSize}px sans-serif`;
+        h += wrapText(item.meta, colsWidth).length * metaSize * LINE_H;
       }
-      return h + GAP_ITEM * lineH;
+      return h + (opts.gapItem ?? GAP_ITEM) * lineH;
     };
 
     // Форма слова «задача» для числа K: 1 задача, 2–4 задачи, 5+ задач
@@ -479,12 +540,514 @@ export async function installShow(handle, log = () => {}, dir = null) {
     };
 
     // Форма строки-свёртки для секции: «Задачи» показывает первые items
-    // («…и ещё K» с падежом по K), «Highlights» и «Темы» — последние
+    // («…и ещё K» с падежом по K), «Highlights», «Хайлайты» и «Темы» — последние
     // («…ещё K раньше»).
     const foldText = (section, dropped) =>
       section.title === 'Задачи'
         ? `…и ещё ${dropped} ${pluralTasks(dropped)}`
         : `…ещё ${dropped} раньше`;
+
+    // ── Раскладка ОБЩЕГО кадра Живого экрана (история 7.2, FR-16) ────────────
+    // Кадры с флагом commonFrame (buildLiveBoard в src/render.mjs) раскладываются
+    // отдельным путём (commonLayout), описанным ниже; прежние виды с таймером
+    // (show_tasks/chronology, LIVE_BOARD=0) раскладываются прежними
+    // layoutColumn/clipSection/clipColumn и этим кодом не задеваются.
+    // Общий кадр приходит одной колонкой (секций всегда три, двухколоночный
+    // show_tasks — прежний вид), поэтому общий путь не знает про две колонки.
+
+
+    // Раскладка общего кадра (история 7.2, FR-16): компактные строки — text и
+    // непустая meta в одной строке через « · » (перенос по словам как прежде);
+    // шрифт основного текста COMMON_TEXT (36px, scale 0.5) фиксирован, масштаб
+    // не уменьшается; отступы между items и секциями меньше прежних. Простой
+    // учёт: layoutColumn-эквивалент заголовков и открытого префикса, затем
+    // необязательные строки по одной с проверкой суммарной высоты. Закрытость
+    // строки — явное поле closed из buildShow (не разбор текста meta); скрытое
+    // показывается с конца, свёртки — прежняя форма foldText.
+    // Возвращает {cols, height} в тех же терминах, что и layoutColumn.
+    const commonLayout = (sections, colsWidth, innerHeight) => {
+      // Простая раскладка общего кадра: фиксированный scale 0.5 (Common_Text
+      // 36px), без фильтра-перерасчёта масштабов. Все строки: text и непустой
+      // meta сведены в одну строку через «·» (meta очищен), wrapText сохраняется.
+      const scale = 0.5;
+      const textSize = COMMON_TEXT;
+      const lineH = textSize * LINE_H;
+      const headH = BASE_TITLE * scale * LINE_H + TAIL_H + 0.25 * BASE_TITLE * scale;
+      const itemsOf = (section) => (section.items ?? []).map((it) => {
+        const text = String(it?.text ?? '');
+        const meta = String(it?.meta ?? '');
+        return {
+          text: meta ? `${text ? `${text} · ` : ''}${meta}` : text,
+          meta: '',
+          closed: it?.closed === true,
+        };
+      });
+      // Строка «Выполнено: …» из «Хронологии» — та же закрытая задача, что уже
+      // показана (или скрыта свёрткой) в «Задачах»: помечаем её closed, и
+      // второстепенный приём («…if (total() > innerHeight) откат») не набивает
+      // ей кадр в ущерб открытым; обязательный префикс ниже принимает её всё же
+      // — но остаток места, а не весь бюджет (FR-16).
+      const isDoneRow = (item) => /^Выполнено:/i.test(item.text);
+      const compact = { textSize, metaSize: BASE_META * scale, titleSize: BASE_TITLE * scale, lineH, gapItem: COMMON_GAP_ITEM };
+      // meta сведена в текст строки (см. itemsOf), а не отдельной строкой:
+      // для замера высоты слитой строки metaSize задаём равным textSize.
+      const opts = { textSize, metaSize: textSize, gapItem: COMMON_GAP_ITEM };
+      // Стартовые диапазоны: у «Задач» диапазон пуст (открытые принимает
+      // согласованный диапазон ниже); у второстепенных секций диапазон пуст,
+      // но last стоит в конце списка — свёртка считает скрытых от last
+      // («…ещё K раньше»), а строки принимает first, сдвигая его к last:
+      // «Хронология» принимает с НАЧАЛА (first растёт), «Хайлайты» — с КОНЦА
+      // (first убывает от items.length). Пустой диапазон first = last рисует
+      // одну свёртку.
+      const startsEmpty = (s) => s.title === 'Задачи' || s.title === 'Хронология';
+      const parts = sections.map((section) => {
+        const items = itemsOf(section).map((item) =>
+          section.title === 'Хронология' && isDoneRow(item) ? { ...item, closed: true } : item);
+        const heights = items.map((item) => itemHeight(item, scale, colsWidth, opts));
+        return {
+          section,
+          items,
+          heights,
+          headH,
+          tasks: section.title === 'Задачи',
+          col: { title: String(section.title ?? ''), items, ...compact },
+          first: startsEmpty(section) ? 0 : items.length,
+          // Пустой диапазон: у секций с начала (Задачи, Хронология) last=0 —
+          // строки принимает согласованный диапазон и второстепенный приём;
+          // у секций с конца (Хайлайты) last=items.length неподвижен, first
+          // двигается от конца к началу: скрытые — начало списка (свёртка
+          // «…ещё K раньше» считает hidden = first).
+          last: items.length,
+        };
+      });
+      // Показывать с конца или с начала — свойство секции: «Хайлайты» и
+      // «Темы» — последние items (свёртка «…ещё K раньше» вверху),
+      // «Хронология» — с НАЧАЛА: её строки — нарратив (Цель, темы,
+      // выполненные), хвост без начала бессмысленен.
+      const fromStart = (p) => p.tasks || p.section.title === 'Хронология';
+      // Строка-свёртка скрытого для диапазона [first, last): у секций с
+      // начала скрыт хвост после last, у секций с конца — начало до first
+      // (last неподвижен и равен числу items). Свёртка нужна при двух и более
+      // скрытых (при одной скрытой item показан целиком).
+      const foldRow = (p, first, last) => {
+        const hidden = fromStart(p) ? p.items.length - (last - first) : first;
+        return hidden > 1 ? { text: foldText(p.section, hidden), meta: '' } : null;
+      };
+      const foldRows = (p, first, last) => {
+        const fold = foldRow(p, first, last);
+        return fold ? [fold] : [];
+      };
+      // Высота секции с границами [first, last): заголовок, items диапазона,
+      // строки-свёртки скрытого. Отступ между секциями здесь не входит — его
+      // считает total и buildCols по числу непустых секций в кадре.
+      const heightOf = (p, first, last) => {
+        const folds = foldRows(p, first, last);
+        return p.headH + p.heights.slice(first, last).reduce((a, b) => a + b, 0)
+          + folds.reduce((a, row) => a + itemHeight(row, scale, colsWidth, opts), 0);
+      };
+      // Суммарная высота кадра: высоты непустых секций и отступы между ними
+      // (COMMON_GAP_SECTION); пустая секция (ни items, ни свёртки) не считается
+      // и отступ не тратит — как в buildCols.
+      const total = () => {
+        let sum = 0, count = 0;
+        for (const p of parts) {
+          if (p.last === p.first && (p.drop || foldRows(p, p.first, p.last).length === 0)) continue;
+          sum += heightOf(p, p.first, p.last) + (count++ ? COMMON_GAP_SECTION : 0);
+        }
+        return sum;
+      };
+
+      // Колонки: items диапазона плюс строки-свёртки скрытого (у секций с
+      // начала — после items, у секций с конца — перед items). Пустая секция
+      // (ни items, ни свёртки) в кадр не входит.
+      function buildCols() {
+        const built = [];
+        for (const p of parts) {
+          const folds = p.drop ? [] : foldRows(p, p.first, p.last);
+          const shown = p.items.slice(p.first, p.last);
+          if ((!shown.length && !folds.length) || p.drop) continue;
+          built.push({
+            col: { ...p.col, items: fromStart(p) ? [...shown, ...folds] : [...folds, ...shown] },
+            height: heightOf(p, p.first, p.last) + (built.length ? COMMON_GAP_SECTION : 0),
+          });
+        }
+        return { cols: packCols(built), height: built.reduce((a, p) => a + p.height, 0) };
+      }
+
+      // Открытые задачи — обязательные: первые n, влезшие вместе с заголовками
+      // всех секций и свёртками скрытого (без второстепенных строк).
+      // openFit — это то, что приняли ВСЕ открытые, а не то, что урезанный
+      // префикс влез.
+      // Открытые идут первыми (buildShow), но закрытые вперемешку возможны —
+      // индекс последнего ОБЯЗАТЕЛЬНОГО item'а: для «Задач» — последней
+      // открытой, для «Хронологии» — последней строки нарратива (Цель, темы);
+      // строки «Выполнено: …» второстепенны наравне с закрытыми (FR-16).
+      const requiredIdx = (p) => p.items.reduce((a, it, k) => (it.closed ? a : k), -1);
+      const tp = parts.find((p) => p.tasks) ?? null;
+      // Индекс последней открытой задачи (обязательного item'а «Задач»).
+      const lastOpen = tp ? requiredIdx(tp) : -1;
+      let openFit = false;
+      if (tp) {
+        // Высота прочих секций с одними свёртками (все их items скрыты) плюс
+        // отступы между всеми секциями кадра.
+        const othersH = () =>
+          parts.reduce((a, q) => (q === tp ? a : a + heightOf(q, q.items.length, q.items.length)), 0)
+          + (parts.length - 1) * COMMON_GAP_SECTION;
+        // Диапазон [0, n) с обязательными первыми n items. Одна отброшенная
+        // открытая не получает свёртки («…и ещё 1 задача») — свёртка только при
+        // скрытых > 1 (см. foldRow).
+        const fitHeight = (n) => {
+          const rows = tp.heights.slice(0, n).reduce((a, b) => a + b, 0);
+          const hidden = tp.items.length - n;
+          const fold = hidden > 1
+            ? itemHeight({ text: foldText(tp.section, hidden), meta: '' }, scale, colsWidth, opts)
+            : 0;
+          return tp.headH + rows + fold;
+        };
+        // Открытых принимаем столько, сколько влезает вместе с заголовками и
+        // свёртками прочих секций: первые n открытых, влезшие в кадр.
+        // Нижняя граница отпускания — openFloor = lastOpen (все, кроме
+        // последней открытой): одна скрытая открытая свёрткой «…и ещё 1» не
+        // показывается (см. foldRow), а при закрытых ниже lastOpen свёртка
+        // «…и ещё K задач» прячет её вместе с закрытыми и молчит о потере
+        // (дефект ревью: 8 из 9). Отпустить последнюю открытую второстепенным
+        // нельзя — ниже openFloor только полный отказ от них (fallback).
+        const openFloor = Math.max(lastOpen, 0);
+        let n = Math.max(lastOpen + 1, 0);
+        while (n > openFloor && fitHeight(n) + othersH() > innerHeight) n--;
+        // Никогда не отпускаем открытые ради заголовков и свёрток пустых
+        // второстепенных секций: если открытый префикс не влезает целиком
+        // вместе с ними (n дошёл до openFloor — последняя открытая осталась
+        // за кадром), прочие секции уходят с кадра совсем и открытые
+        // принимаются на весь бюджет (обязательное важнее необязательного,
+        // FR-16). Тот же fallback и когда не влезает даже одно открытое.
+        if (n <= openFloor && lastOpen >= 0) {
+          const headsOnly = parts.reduce((a, q) => (q === tp ? a : a + q.headH), 0)
+            + (parts.length - 1) * COMMON_GAP_SECTION;
+          n = Math.max(lastOpen + 1, 0);
+          while (n > 0 && fitHeight(n) + headsOnly > innerHeight) n--;
+          if (n === 0) {
+            n = tp.items.length;
+            while (n > 1 && fitHeight(n) > innerHeight) n--;
+            // Прочие секции пустуют (ни строк, ни свёрток) — убираем их из
+            // кадра совсем: openFit ниже окажется true, а второстепенный приём
+            // без запрета набрал бы их обратно поверх открытых (FR-16).
+            for (const q of parts) if (q !== tp) { q.first = 0; q.last = 0; q.drop = true; }
+          }
+        }
+        openFit = n >= lastOpen + 1;
+        tp.first = 0;
+        tp.last = n;
+      }
+
+      // Второстепенное: строки «Хронологии»/«Хайлайтов» — кандидатами по
+      // порядку документов. При переполнении они уходят с кадра раньше
+      // закрытых (FR-16). Закрытые задачи принимаются только когда влезают
+      // ВСЕ открытые: половина закрытых важнее целой Хронологии, но и отказ
+      // от них лучше переполнения. Если открытые не поместились, принимаеться
+      // нечего — урезанный префикс открытых остаётся один.
+      if (openFit && tp) {
+        // Кандидаты по порядку документов (секции раньше, строки внутри
+        // секции раньше). Показывать с конца или с начала — свойство секции:
+        // «Хайлайты» и «Темы» — последние items (свёртка «…ещё K раньше»
+        // вверху), «Хронология» — с НАЧАЛА: её строки — нарратив (Цель, темы,
+        // выполненные), хвост без начала бессмысленен.
+        // Граница приёма — фактическая нижняя строка отрисовки (y строки
+        // ≤ PAD + innerH — ниже drawSection не рисует): height-суммы секций
+        // на доли строки расходятся с отрисовкой, и «вписанный по высоте»
+        // кадр лез за край поля, перекрывая следующие секции.
+        const baselineH = (p) => {
+          const shown = p.items.slice(p.first, p.last);
+          const folds = p.drop ? [] : foldRows(p, p.first, p.last);
+          if (!shown.length && !folds.length) return headH + TAIL_H;
+          const rowsH = p.heights.slice(p.first, p.last).reduce((a, b) => a + b, 0)
+            + folds.reduce((a, row) => a + itemHeight(row, scale, colsWidth, opts), 0);
+          return headH + TAIL_H + rowsH - lineH * 0.15; // базовая линия последней строки
+        };
+        // Явный диапазон tasksOverride — то же, но «Задачи» смотрятся на
+        // [0, n): приём закрытых с поправкой на силу (inFrameWithRoom)
+        // проверяет кадр при гипотетическом tp.last = n.
+        const inFrame = (tasksOverride) => {
+          let y = 0, last = 0;
+          for (const q of parts) {
+            if (q.drop) continue;
+            const first = q === tp && tasksOverride !== undefined ? 0 : q.first;
+            const l = q === tp && tasksOverride !== undefined ? tasksOverride : q.last;
+            const shown = q.items.slice(first, l);
+            const folds = q.drop ? [] : foldRows(q, first, l);
+            if (!shown.length && !folds.length) continue;
+            last = Math.max(last, y + baselineH(q));
+            y += heightOf(q, first, l) + COMMON_GAP_SECTION;
+          }
+          return last <= innerHeight + 1e-6;
+        };
+        // Обязательный префикс «Хронологии» (Цель, темы) обязателен при любом
+        // переполнении: принимается силой, лишнее снизу отсекает бюджет
+        // отрисовки.
+        for (const p of parts) {
+          if (p.tasks || p.drop || !fromStart(p)) continue;
+          const stop = requiredIdx(p);
+          if (stop >= p.last) p.last = stop + 1;
+        }
+        // Хвост закрытых задач — по одной строке: все закрытые, влезшие до
+        // нижней границы кадра; скрытый остаток показывает свёртка «…и ещё K
+        // задач» (FR-16: закрытые уступают открытым, но показываются целиком
+        // или частично — а не все или никакие). Откат по одной строке, приём
+        // без остановки на первом отказе: принятие строки меняет свёртки, и
+        // сумма может временно вырасти.
+        const takeClosedTail = (freeRoom = () => {}) => {
+          // Откат хвоста — только когда не хватает ОБЯЗАТЕЛЬНЫХ открытых
+          // (все принятые строки после lastOpen+1 уже открыты — иначе и
+          // откатывать нечего). Иначе закрытые уступают место хайлайтам и
+          // хронологии, уже занявшим кадр (FR-16: закрытые уходят с кадра
+          // раньше, а не вытесняют принятый необязательный контент).
+          // Поправка на силу: префикс Хронологии, принятый за границу кадра
+          // (обрежется бюджетом отрисовки), не держит место закрытых.
+          const room = () => inFrame() || inFrameWithRoom(tp.last);
+          while (tp.last > lastOpen + 1 && tp.last > nOpenNeeded() && !room()) tp.last--;
+          // Приём по одной строке с ПОВТОРНЫМ ПРОСМОТРОМ до покоя: добавление
+          // строки меняет свёртки (свёртка появляется/исчезает при скрытых > 1),
+          // сумма не монотонна — строка, отказавшая на первом витке, может
+          // влезть после соседей. За виток принимается хоть одна строка, иначе
+          // стоп (дальше повторять бессмысленно).
+          for (;;) {
+            let gained = false;
+            for (let k = tp.last; k < tp.items.length; k++) {
+              const prev = tp.last;
+              tp.last = k + 1;
+              // Бюджет с поправкой на силу: префикс Хронологии, принятый за
+              // границу кадра, обрежется бюджетом отрисовки — закрытые строки
+              // в его место inFrame не пустит (сумма за innerHeight), а по
+              // факту кадр их вместит.
+              if (!inFrame() && !inFrameWithRoom(k + 1)) {
+                // Строка не влезла: второстепенные дубли «Хронологии»
+                // уступают ей место (строки «Задач» первостепеннее), затем
+                // проба повторяется.
+                freeRoom();
+                if (!inFrame() && !inFrameWithRoom(k + 1)) tp.last = prev;
+              }
+              if (tp.last > prev) gained = true;
+            }
+            if (!gained) break;
+          }
+        };
+        // Сколько первых открытых задач влезает при текущих прочих секциях
+        // (для отката хвоста: открытые важнее закрытых и необязательного).
+        const nOpenNeeded = () => {
+          let n = tp.items.length;
+          while (n > lastOpen + 1 && !inFrame(n)) n--;
+          return n;
+        };
+        // Приём закрытой строки, когда переполнение кадра создаёт только
+        // принятый силой префикс Хронологии (он не дорисуется): считаем
+        // нижнюю линию без его лишней высоты.
+        const inFrameWithRoom = (n) => {
+          // Недорисованные строки обязательного префикса Хронологии: его
+          // последний принятый item стоит за нижней границей — считаем,
+          // сколько его строк (по 1 строке items) не дорисуется, и снимаем их
+          // высоты с суммы кадра.
+          let forced = 0;
+          for (const q of parts) {
+            if (q.tasks || q.drop || !fromStart(q)) continue;
+            const req = Math.min(q.last, requiredIdx(q) + 1);
+            if (req > q.first && baselineH(q) > innerHeight + 1e-6) {
+              // нижняя строка префикса за кадром — сколько строк префикса
+              // оказались за границей (префикс идёт первым, строки по lineH)
+              const over = baselineH(q) - innerHeight;
+              forced = Math.min(req - q.first, Math.ceil(over / lineH) - 1);
+              forced = Math.max(0, forced) * lineH;
+            }
+          }
+          let y = 0, last = 0;
+          for (const q of parts) {
+            if (q.drop) continue;
+            const first = q === tp ? 0 : q.first;
+            const l = q === tp ? n : q.last;
+            const shown = q.items.slice(first, l);
+            const folds = foldRows(q, first, l);
+            if (!shown.length && !folds.length) continue;
+            last = Math.max(last, y + baselineH(q));
+            y += heightOf(q, first, l) + COMMON_GAP_SECTION;
+          }
+          return last - forced <= innerHeight + 1e-6;
+        };
+        // Обязательный префикс «Хронологии» (Цель, темы): принимается силой,
+        // даже когда не влезает; его высота вычитается из бюджета закрытых —
+        // строки, которые не дорисуются, не должны держать место хвоста.
+        const forcedPrefixH = () => {
+          let h = 0;
+          for (const q of parts) {
+            if (q.tasks || q.drop || !fromStart(q)) continue;
+            const req = Math.min(q.last, requiredIdx(q) + 1);
+            h += q.heights.slice(q.first, req).reduce((x, b) => x + b, 0);
+          }
+          return h;
+        };
+        // Порядок приёмов (FR-16): хвост закрытых задач — до второстепенного
+        // (строки «Задач» раньше в документе); освобождённое открытыми место
+        // занимают закрытые, а не дубли «Выполнено: …» и хайлайты. Приём
+        // второстепенного — с ПОВТОРНЫМ ПРОСМОТРОМ после каждого отказа:
+        // добавление строки меняет свёртки (скрытые перестают считаться,
+        // свёртка исчезает), и следующий кандидат может влезть.
+        // Хайлайты (и «Темы») — последние события встречи: их хвост на кадре
+        // бронирован и не вытесняется строками-дублями «Выполнено: …» из
+        // середины документа (FR-16, проверка «закрытые не идут в ущерб
+        // хайлайтам»). Броня — все строки секции (ее items коротки и их немного);
+        // если броня целиком не влезает вместе с открытыми, открытые важнее и
+        // броня снимается (ни одного хайлайта на кадре).
+        const HL_RESERVE = 3;
+        const fromStartParts = parts.filter((p) => !p.tasks && !p.drop && fromStart(p));
+        const fromEndParts = parts.filter((p) => !p.tasks && !p.drop && !fromStart(p));
+        const takeHl = () => {
+          for (const p of fromEndParts) {
+            const floor = Math.max(0, p.items.length - HL_RESERVE);
+            // Целый хвост или ничего: приём по одной строке оставляет «дырявый»
+            // набор (2 строки из 3 — потерянная молчит, свёртка о ней не
+            // говорит), а тестовый контракт простого кадра требует весь хвост.
+            const whole = floor === 0 && p.first > 0;
+            if (whole) {
+              p.first = 0;
+              if (!inFrame()) p.first = p.items.length;
+              continue;
+            }
+            for (let k = p.first; k > floor; k--) {
+              const prev = p.first;
+              p.first = k - 1;
+              // без break: см. takeChron — отказ не блокирует следующие
+              if (!inFrame()) p.first = prev;
+            }
+          }
+        };
+        // Закрытые задачи не показываются в Хронологии раньше, чем показаны в
+        // «Задачах» (FR-16): дубли «Выполнено: …» принимают только закрытые с
+        // начала списка — те же, что видны в хвосте «Задач».
+        const takeChron = () => {
+          for (const p of fromStartParts) {
+            // Последние строки «Выполнено: …» — дубли закрытых задач: их хвост
+            // уступает хвосту закрытых в «Задачах» (capChron не даёт дублям
+            // показать закрытую больше, чем видно в «Задачах»), поэтому дубли
+            // принимают не дальше cap.
+            const limit = p.section.title === 'Хронология'
+              ? Math.min(p.items.length, requiredIdx(p) + 1 + Math.max(0, tp.last - (lastOpen + 1)))
+              : p.items.length;
+            for (let k = p.last; k < limit; k++) {
+              const prev = p.last;
+              p.last = k + 1;
+              // без break: отказ не блокирует следующие строки — добавление
+              // строки меняет свёртки, сумма может вырасти временно
+              if (!inFrame()) p.last = prev;
+            }
+          }
+        };
+        // Хайлайты принимают ПЕРВЫМ проходом — до обязательного префикса
+        // Хронологии и дублей «Выполнено: …»: закрытые задачи и строки
+        // Хронологии уступают хайлайтам место на кадре (FR-16, «закрытые не
+        // идут в ущерб хайлайтам»). Цель и темы — тоже обязательное
+        // второстепенное, но после хайлайтов. Дубли добирает takeChron —
+        // вторым проходом, после закрытых (см. монтаж приёмов ниже).
+        // Хайлайты (броня) — обязательное второстепенное: принимает их всегда
+        // (если влезли — стоят, откат ради закрытых их не снимает).
+        const takeHlOnly = () => { takeHl(); };
+        const takeSecondary = () => {
+          takeHl();
+          for (const p of fromStartParts) {
+            const stop = requiredIdx(p);
+            if (stop >= p.last) p.last = stop + 1;
+          }
+        };
+        // Cap: дубли «Выполнено: …» не показывают закрытую больше, чем
+        // показано в «Задачах» (число принятых закрытых хвоста).
+        const capChron = () => {
+          const shownClosed = Math.max(0, tp.last - (lastOpen + 1));
+          for (const p of parts) {
+            if (p.tasks || p.drop || p.section.title !== 'Хронология') continue;
+            const cap = requiredIdx(p) + 1 + shownClosed;
+            if (p.last > cap) p.last = cap;
+          }
+        };
+        // Резерв освобождает место под закрытые, которые не влезли: из
+        // «Хронологии» снимаются строки-дубли «Выполнено: …» (закрытая уже
+        // видна или скрыта свёрткой в «Задачах» — дубль не теряется), по
+        // одной с проверкой, что освобождённого хватает на принятую
+        // закрытую. Хайлайты и обязательный префикс (Цель, темы) не
+        // задеваются.
+        const freeRoomForClosed = () => {
+          for (const q of parts) {
+            if (q.tasks || q.drop || q.section.title !== 'Хронология') continue;
+            const budget = q.last - requiredIdx(q); // защита от зацикливания
+            for (let g = 0; g < budget && q.last - 1 > requiredIdx(q); g++) {
+              const prev = q.last;
+              q.last = prev - 1;
+              // Освобождённое место занято закрытым хвостом — проверка с
+              // гипотетическим полным хвостом «Задач» (иначе inFrame всегда
+              // «в кадре» и дубли снимались бы, даже когда закрытым не helped).
+              const need = tp.last < tp.items.length - 1 ? tp.items.length : undefined;
+              if (!inFrame(need) && !inFrameWithRoom(need ?? tp.last)) q.last = prev;
+            }
+          }
+        };
+        // Порядок приёмов (FR-16). Обязательные открытые уже приняты; далее:
+        // 1) хвост закрытых задач — строки «Задач» раньше в документе, место
+        //    открытого кадра занимают закрытые, а не дубли и хайлайты;
+        // 2) второстепенное — хайлайты (броня: целый хвост или ничего) и
+        //    обязательный префикс Хронологии, БЕЗ дублей «Выполнено: …» —
+        //    иначе дубли съедят забронированное хайлайтам место;
+        // 3) хвост ПОВТОРНО: обязательный префикс Хронологии принимается силой
+        //    за границу кадра (бюджет отрисовки его обрежет) и при пустой
+        //    секции вытесняет закрытые — освобождённое ими место занимают
+        //    снова закрытые (строки «Задач» первостепеннее необязательного);
+        //    при принятых хайлайтах откат не срабатывает (см. нить отката),
+        //    броня не нарушается;
+        // 4) cap — дубли не показывают закрытую больше, чем видно в «Задачах»;
+        // 5) дубли добирают освободившееся место (лучше пустого места), но не
+        //    дальше cap; финальный cap — страховка (после него хвост не
+        //    принимают: повторный приём вернул бы дубли и зациклил
+        //    перетягивание).
+        takeSecondary();
+        // При приёме закрытых дубли «Хронологии» уступают им место: строки
+        // «Задач» в документе первостепеннее необязательных дублей (FR-16).
+        takeClosedTail(freeRoomForClosed);
+        // Место, освобождённое приёмом хайлайтов (броня FR-16), занимают
+        // хайлайты, а не закрытые: закрытые добирают остаток только при полном
+        // хвосте хайлайтов — иначе они снова вытеснят бронь («дыра» вернётся).
+        takeHlOnly();
+        if (parts.every((p) => p.tasks || p.drop || fromStart(p) || p.first === 0)) takeClosedTail();
+        // Финальный cap — ПЕРЕД дублями: дубли добирают место в уже
+        // урезанных границах (иначе они наберут сверх cap и финальная
+        // обрезка оставит дыру после «Задач»).
+        capChron();
+        takeChron(); // дубли «Выполнено: …» добирают остаток, в границах cap
+        // Страховка от переполнения (FR-16): нижняя базовая линия отрисовки не
+        // выходит за поле. Приём закрытых выше монотонен по inFrame, но свёртки
+        // могут временно раздвинуть кадр — откатываем лишнее с конца кадра.
+        const bottomLine = () => {
+          let y = 0, last = 0;
+          for (const q of parts) {
+            if (q.drop) continue;
+            const shown = q.items.slice(q.first, q.last);
+            const folds = foldRows(q, q.first, q.last);
+            if (!shown.length && !folds.length) continue;
+            last = Math.max(last, y + baselineH(q));
+            y += heightOf(q, q.first, q.last) + COMMON_GAP_SECTION;
+          }
+          return last;
+        };
+        const shrinkTo = (p, floor) => {
+          while (p.last > floor && bottomLine() > innerHeight + 1e-6) p.last--;
+        };
+        if (bottomLine() > innerHeight + 1e-6) {
+          for (const p of [...parts].reverse()) {
+            if (p === tp || p.drop) continue;
+            const floor = fromStart(p) ? Math.min(p.last, requiredIdx(p) + 1) : p.first;
+            shrinkTo(p, floor);
+            if (bottomLine() <= innerHeight + 1e-6) break;
+          }
+          if (bottomLine() > innerHeight + 1e-6) shrinkTo(tp, lastOpen + 1);
+        }
+      }
+
+      return buildCols();
+    };
 
     // Разметка секции при масштабе scale в колонке шириной colsWidth: целиком
     // ВСЕ items, ничего не обрезается; только замеры, рисование не делает.
@@ -664,7 +1227,7 @@ export async function installShow(handle, log = () => {}, dir = null) {
     // поэтому переполнение исключено.
     const packCols = (parts) => {
       let y = 0;
-      return parts.map((p, i) => {
+      return parts.map((p) => {
         const at = y;
         y += p.height;
         return { col: p.col, y: at };
@@ -673,35 +1236,43 @@ export async function installShow(handle, log = () => {}, dir = null) {
 
     // Отрисовка секции: заголовок жирным с линией под ним, items с переносом,
     // meta — отдельной строкой меньшим шрифтом и прозрачностью.
-    const drawSection = (col, x, y, width) => {
+    // budgetH — низ поля (y + innerHeight): строка, базовая линия которой
+    // выходит за него, не рисуется. Нужен при перегрузе обязательного: открытая
+    // задача, не влезшая целиком, остаётся в диапазоне (обязательное важнее),
+    // но за кадр не лезет. Без бюджета (Infinity) — прежнее поведение.
+    const drawSection = (col, x, y, width, budgetH = Infinity) => {
+      const gapItem = col.gapItem ?? GAP_ITEM; // общий кадр задаёт свой отступ между items
+      const bottom = y + budgetH;
+      const line = (s, yy, font, alpha) => {
+        if (yy > bottom) return;
+        ctx.font = font;
+        ctx.globalAlpha = alpha;
+        ctx.fillText(s, x, yy);
+      };
       ctx.globalAlpha = 1;
       ctx.fillStyle = FG;
-      ctx.font = `bold ${col.titleSize}px sans-serif`;
-      y += col.titleSize * LINE_H; // базовая линия заголовка (высота строки = titleSize * LINE_H)
-      ctx.fillText(col.title, x, y);
-      y += 0.25 * col.titleSize;
-      ctx.globalAlpha = RULE_ALPHA;
-      ctx.fillRect(x, y, width, Math.max(2, Math.round(col.titleSize * 0.03)));
+      line(col.title, y + col.titleSize * LINE_H, `bold ${col.titleSize}px sans-serif`, 1); // базовая линия заголовка (высота строки = titleSize * LINE_H)
+      y += col.titleSize * LINE_H + 0.25 * col.titleSize;
+      if (y <= bottom) {
+        ctx.globalAlpha = RULE_ALPHA;
+        ctx.fillRect(x, y, width, Math.max(2, Math.round(col.titleSize * 0.03)));
+      }
       ctx.globalAlpha = 1;
       y += TAIL_H;
       for (const item of col.items) {
         if (item.text) {
-          ctx.font = `${col.textSize}px sans-serif`;
-          for (const line of wrapText(item.text, width)) {
+          for (const ln of wrapText(item.text, width)) {
             y += col.lineH;
-            ctx.fillText(line, x, y);
+            line(ln, y, `${col.textSize}px sans-serif`, 1);
           }
         }
         if (item.meta) {
-          ctx.font = `${col.metaSize}px sans-serif`;
-          ctx.globalAlpha = META_ALPHA;
-          for (const line of wrapText(item.meta, width)) {
+          for (const ln of wrapText(item.meta, width)) {
             y += col.metaSize * LINE_H;
-            ctx.fillText(line, x, y);
+            line(ln, y, `${col.metaSize}px sans-serif`, META_ALPHA);
           }
-          ctx.globalAlpha = 1;
         }
-        y += GAP_ITEM * col.lineH;
+        y += gapItem * col.lineH;
       }
     };
 
@@ -722,9 +1293,18 @@ export async function installShow(handle, log = () => {}, dir = null) {
         }
         return;
       }
+      // Две секции (прежний show_tasks) — колонками 60/40; иначе одной колонкой.
       const twoColumns = sections.length === 2;
       const innerW = canvas.width - 2 * PAD;
       const innerH = canvas.height - 2 * PAD;
+      // Общий кадр Живого экрана (флаг commonFrame из buildLiveBoard): отдельная
+      // раскладка с приоритетом открытых задач; прежние виды — прежний путь.
+      if (last.commonFrame === true && !twoColumns) {
+        const { cols } = commonLayout(sections, innerW, innerH);
+        ctx.fillStyle = FG;
+        for (const { col, y } of cols) drawSection(col, PAD, PAD + y, innerW, innerH - y);
+        return;
+      }
       const gap = 80; // зазор между колонками (в него встаёт вертикальная линия)
       const leftX = PAD;
       const leftW = twoColumns ? Math.round(innerW * 0.6) - gap / 2 : innerW;
@@ -796,14 +1376,33 @@ export async function installShow(handle, log = () => {}, dir = null) {
 
     // Включить демонстрацию: клик #btn-screensharing-off, ждать #btn-screensharing-on.
     // Уже идёт — true без клика; кнопка не появилась за 5 с — одна повторная попытка
-    // клика (под тем же замком), и всё ещё нет — false.
+    // клика (под тем же замком), и всё ещё нет — отказ.
     // Всё под uiLock: не переплетается с набором текста в чате.
-    async start() {
+    // Возвращает ТОЛЬКО булево: true при эфире, false при отказе (Q-3). Каждый
+    // отказ доложен и передаёт вызывающему код этапа через onFailure (Q-3):
+    // 'no_button' (кнопка запуска не видна), 'click_failed' (ни один клик не
+    // удался), 'no_confirm' (хотя бы один клик прошёл, но #btn-screensharing-on
+    // не появилась за 5 с), 'error' (прочее исключение). onFailure необязателен:
+    // без него отказ — просто false, как раньше.
+    async start(onFailure) {
+      const reject = (code) => {
+        if (typeof onFailure === 'function') onFailure(code);
+        return false;
+      };
       return uiLock(page, async () => {
         try {
           if (await visible('btn-screensharing-on')) return true;
-          if (!(await visible('btn-screensharing-off'))) return false;
-          await page.locator('#btn-screensharing-off').first().click({ timeout: CLICK_TIMEOUT }).catch((e) => log(`show.start: клик не удался: ${e.message}`));
+          if (!(await visible('btn-screensharing-off'))) {
+            log('Показ не включился: #btn-screensharing-off не видна');
+            return reject('no_button');
+          }
+          // Успешные клики (Q-3): ноль после обеих попыток — click_failed,
+          // хотя бы один при отсутствии подтверждения — no_confirm.
+          let clickOk = 0;
+          await page.locator('#btn-screensharing-off').first().click({ timeout: CLICK_TIMEOUT }).then(
+            () => { clickOk++; },
+            (e) => log(`show.start: клик не удался: ${e.message}`),
+          );
           let ok = false;
           try {
             await page.locator('#btn-screensharing-on').first().waitFor({ state: 'visible', timeout: 5000 });
@@ -811,15 +1410,25 @@ export async function installShow(handle, log = () => {}, dir = null) {
           } catch {
             // За 5 с кнопка не появилась: одна повторная попытка клика под тем же замком.
             log('Показ: повторная попытка');
-            await page.locator('#btn-screensharing-off').first().click({ timeout: CLICK_TIMEOUT }).catch((e) => log(`show.start: клик не удался: ${e.message}`));
+            await page.locator('#btn-screensharing-off').first().click({ timeout: CLICK_TIMEOUT }).then(
+              () => { clickOk++; },
+              (e) => log(`show.start: клик не удался: ${e.message}`),
+            );
             await page.locator('#btn-screensharing-on').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
             ok = await visible('btn-screensharing-on');
           }
-          log(ok ? 'Показ включён' : 'Показ не включился: #btn-screensharing-on не появилась');
-          return ok;
+          if (ok) {
+            log('Показ включён');
+            return true;
+          }
+          // Этап отказа (Q-3): ни один клик не удался — click_failed; хоть один
+          // прошёл, но подтверждения нет — no_confirm.
+          const stage = clickOk === 0 ? 'click_failed' : 'no_confirm';
+          log(`Показ не включился (${stage}): #btn-screensharing-on не появилась`);
+          return reject(stage);
         } catch (err) {
           log(`show.start: ${err.message}`);
-          return false;
+          return reject('error');
         }
       });
     },
@@ -1147,32 +1756,74 @@ export async function installChat(handle, guestName, onMessage, log = () => {}) 
 
 // Код AudioWorklet-процессора: копит моно Float32 и каждые 1600 отсчётов (~100 мс при 16 кГц)
 // отправляет чанк в основной поток. Звук никуда не воспроизводится — выходной сигнал нулевой.
+// Любые присутствующие ch накапливаются, включая цифровые нули: DION на паузах
+// отдаёт трек цифровыми нулями при живом входе, а сегментатор сам завершает фразу
+// по тишине — чанки тишины должны доходить до Node (стенд 23.11: при очистке на
+// нулевых окнах сегментатор не видел ни одного нулевого чанка и не завершал фразу).
+// Хвост сбрасываем только при пропадании входа (вход умер между переподключениями):
+// иначе хвост умершего трека приклеится к первому чанку нового звука.
+// kind=reset (ставит основной поток при переподключении) — сбросить буфер:
+// MediaStreamSource нового трека стартует с его буфера и первые чанки несут
+// «предысторию» (старый звук или новый тон раньше времени); переходный интервал
+// стенд R-1 отбирает по НЕЗАВИСИМОМУ времени замены, меток в чанке нет.
+// Чанк уходит и в цифровой тишине — тишину НЕ распознать по окнам process():
+// при живом тишашем входе Chromium отдаёт 128-сэмпловые окна цифровых нулей,
+// но тон 240/1000 Гц после ресемплинга 48→16 кГц даёт ровно такие же нулевые
+// окна в фазовых узлах (проба 23.11: первые 12 чанков живого тона 240 Гц —
+// сплошные нули), а сегментатору чанки тишины нужны для конца фразы.
+// kind=state (запрашивает stop ДО отключения) — процесс отвечает, вызывался ли
+// process после последнего сброса (wasActive): факт для журнала. Успех stop от
+// него НЕ зависит: тихий вход — всё равно успешная остановка. После отключения
+// к порту не обращаемся вовсе — что процесс молчит, доказывает стенд: после
+// stop чанков не приходит.
 const WORKLET_CODE = `
 class PcmChunker extends AudioWorkletProcessor {
   constructor() {
     super();
     this.chunks = [];
     this.total = 0;
+    this.activeSinceReset = false; // вызывался ли process с входом после сброса
+    this.pendingState = false; // stop просит состояние (только до отключения)
+    this.port.onmessage = (ev) => {
+      const msg = ev.data || {};
+      if (msg.kind === 'reset') {
+        this.chunks = [];
+        this.total = 0;
+        this.activeSinceReset = false;
+      } else if (msg.kind === 'state') {
+        this.pendingState = true;
+      }
+    };
   }
   process(inputs) {
     const ch = inputs[0] && inputs[0][0];
     if (ch) {
+      this.activeSinceReset = true;
       this.chunks.push(ch.slice());
       this.total += ch.length;
-      while (this.total >= 1600) {
-        const out = new Float32Array(1600);
-        let done = 0;
-        while (done < 1600) {
-          const head = this.chunks[0];
-          const take = Math.min(head.length, 1600 - done);
-          out.set(head.subarray(0, take), done);
-          done += take;
-          if (take === head.length) this.chunks.shift();
-          else this.chunks[0] = head.subarray(take);
-        }
-        this.total -= 1600;
-        this.port.postMessage(out);
+    } else {
+      // входа нет (источник отсоединён до следующего переподключения):
+      // хвост умершего трека выбрасываем, дублей и склейки не будет
+      this.chunks = [];
+      this.total = 0;
+    }
+    while (this.total >= 1600) {
+      const out = new Float32Array(1600);
+      let done = 0;
+      while (done < 1600) {
+        const head = this.chunks[0];
+        const take = Math.min(head.length, 1600 - done);
+        out.set(head.subarray(0, take), done);
+        done += take;
+        if (take === head.length) this.chunks.shift();
+        else this.chunks[0] = head.subarray(take);
       }
+      this.total -= 1600;
+      this.port.postMessage(out);
+    }
+    if (this.pendingState) {
+      this.pendingState = false;
+      this.port.postMessage({ kind: 'state', wasActive: this.activeSinceReset });
     }
     return true;
   }
@@ -1184,7 +1835,29 @@ registerProcessor('pcm-chunker', PcmChunker);
 // Звук не пишется ни в файл, ни в журнал (AD-7): чанки только в памяти, через callback.
 // onPcm(samples: Int16Array, tEnd: number) — tEnd = время конца чанка по часам страницы
 // (те же часы, что у индикатора говорящего), а не Date.now() в Node.
-export async function startAudioCapture(handle, onPcm) {
+// Восстановление (R-1, отложено из `e56649e`): DION при переподключении пересоздаёт
+// аудиотрек — новым MediaStream в srcObject или заменой трека внутри того же
+// MediaStream. Смена srcObject не даёт в Chromium событий вообще (ни removetrack,
+// ни ended на старом потоке — проверено офлайн-стендом
+// tools/eval-audio-capture-reconnect.mjs), поэтому вход опирается на опрос: каждые
+// POLL_MS захват выбирает живой аудиотрек под <audio>; трек тот же и жив — ничего
+// не делаем; identity трека изменилась — отсоединяем старый source и подключаем
+// новый (MediaStream([track])) поверх ЕДИНОГО AudioContext и ЕДИНСТВЕННОГО
+// AudioWorklet на весь захват; контекст создаётся один раз при старте и живёт до
+// stop(). Трека нет — отсоединяем старое подключение и ждём следующего опроса
+// (одно событие stalled на эпизод, повторы не чаще STALLED_RETRY_MS). Треки и
+// потоки DION захват только слушает — не останавливает и не пересобирает (один
+// микшированный аудиотрек остаётся как есть). Тишина при живом треке — пауза
+// встречи, переподключение её не трогает.
+// Часы чанков — tEnd = base + ctx.currentTime (часы страницы, та же база, что у
+// индикатора говорящего); на паузах и переподключениях часы не пересобираются.
+// События восстановления (src_change / track_ended / stalled) — в журнал встречи
+// (FR-14) через handle.onAudioEvent. Возвращает async stop() — штатная очистка:
+// синхронно снять слушатели и интервал, отключить узлы, вызвать ctx.close один
+// раз и дождаться его; повторный вызов ждёт тот же промис и тот же результат.
+// Успех stop НЕ зависит от того, шел ли звук: тихий вход — всё равно успешная
+// остановка. listen.mjs вызывает её в shutdown, до закрытия браузера.
+export async function startAudioCapture(handle, onPcm = () => {}) {
   // Приём чанков из страницы: base64 от Int16 → Int16Array; время конца чанка берём из страницы.
   // Копируем в свой Int16Array: буфер маленького base64 лежит в общем пуле Node, .buffer — чужая память.
   await handle.page.exposeFunction('__dionPcm', (b64, tEnd) => {
@@ -1193,44 +1866,76 @@ export async function startAudioCapture(handle, onPcm) {
     for (let i = 0; i < samples.length; i++) samples[i] = buf.readInt16LE(i * 2);
     onPcm(samples, typeof tEnd === 'number' ? tEnd : Date.now());
   });
+  // События восстановления (src_change / track_ended / stalled) — в журнал встречи.
+  await handle.page.exposeFunction('__dionAudioEvent', (ev) => {
+    (handle.onAudioEvent || (() => {}))(ev);
+  });
 
-  const started = await handle.page.evaluate(async (workletCode) => {
-    const audio = [...document.querySelectorAll('audio')]
-      .find((a) => a.srcObject && a.srcObject.getAudioTracks().length);
-    if (!audio) return false;
+  const started = await handle.page.evaluate(async ({ workletCode }) => {
+    // Живой аудиотрек под первым <audio>, в потоке которого он ещё числится;
+    // нет такого — null. Перебираем ВСЕ <audio>: трек DION может пережить смену
+    // srcObject у элемента (в стенде — новый поток в том же <audio>, трек
+    // старого потока жив), тогда вход — streams[0] найденного трека. Поток
+    // возвращаем вместе с треком: слушатели вешаем на актуальный объект потока
+    // — MediaStreamTrack.streams в Chromium недоступен (у трека вне DOM-потоков
+    // stream null — слушателей не вешаем, опрос и «ended» работают).
+    const liveInput = () => {
+      for (const el of document.querySelectorAll('audio')) {
+        const stream = el.srcObject;
+        if (!stream) continue;
+        const track = stream.getAudioTracks().find((t) => t.readyState === 'live');
+        if (track) return { track, stream };
+      }
+      return null;
+    };
+    if (!liveInput()) return false;
 
+    const POLL_MS = 250;           // опрос входа: смена srcObject без событий JS
+    const STALLED_RETRY_MS = 1500; // событие stalled — не чаще этого за эпизод «нет трека»
+
+    // Единый AudioContext и единственный AudioWorklet на весь захват: создаются
+    // один раз при старте и живут до stop(). Переподключение — только смена
+    // MediaStreamSource у того же worklet.
     const ctx = new AudioContext({ sampleRate: 16000 });
-    // Часы чанков — часы страницы: base = wall-clock страницы в момент старта контекста.
-    // После сна хоста или скачка часов часы AudioContext расходятся с системными навсегда,
-    // поэтому base перепривязывается при расхождении больше 2 с (см. onmessage).
-    let base = Date.now() - ctx.currentTime * 1000;
     const url = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
     await ctx.audioWorklet.addModule(url);
     URL.revokeObjectURL(url);
-
-    const source = ctx.createMediaStreamSource(audio.srcObject);
     const worklet = new AudioWorkletNode(ctx, 'pcm-chunker');
     // Chrome не вызывает process() у узла, не связанного с выходом: подключаем через
     // нулевое усиление — звук не слышен (AD-7).
     const mute = ctx.createGain();
     mute.gain.value = 0;
     worklet.connect(mute).connect(ctx.destination);
-    // Перепривязка часов: расхождение больше 2 с (сон хоста, скачок системных часов)
-    // исправляется на чанке; лог — один раз за эпизод расхождения.
+
+    // Часы чанков — часы страницы: base = wall-clock страницы в момент старта контекста.
+    // После сна хоста или скачка часов часы AudioContext расходятся с системными навсегда,
+    // поэтому base перепривязывается при расхождении больше 2 с (см. onmessage).
+    let base = Date.now() - ctx.currentTime * 1000;
     const CLOCK_DRIFT_MS = 2000;
     let driftLogged = false;
+    // Служебное сообщение процесса (state — его запрашивает только очистка)
+    // гасится здесь; ответ state stop() читает через addEventListener('message')
+    // ниже (только ДО отключения). Счётчиков и массивов диагностик нет.
     worklet.port.onmessage = (ev) => {
-      const f32 = ev.data;
+      const msg = ev.data || {};
+      if (!(msg instanceof Float32Array)) return; // служебные ответы — не чанки
+      const f32 = msg;
       const i16 = new Int16Array(f32.length);
       for (let i = 0; i < f32.length; i++) {
         const v = Math.max(-1, Math.min(1, f32[i]));
         i16[i] = v < 0 ? v * 32768 : v * 32767;
       }
-      let tEnd = base + ctx.currentTime * 1000;
+      // Часы чанка — base + ctx.currentTime (часы AudioContext, привязанные к
+      // wall-clock страницы на старте). На догоне нового подключения часы
+      // источника отстают от wall-clock (источник стартует с буфера трека);
+      // tEnd таких чанков отстаёт — переходный интервал стенд R-1 отбирает по
+      // НЕЗАВИСИМОМУ времени замены, а не по tEnd. Перепривязка base — на
+      // расхождение больше 2 с (сон хоста, скачок системных часов), как в
+      // версии до R-1.
+      const tEnd = base + ctx.currentTime * 1000;
       const drift = tEnd - Date.now();
       if (Math.abs(drift) > CLOCK_DRIFT_MS) {
         base = Date.now() - ctx.currentTime * 1000;
-        tEnd = base + ctx.currentTime * 1000;
         if (!driftLogged) {
           console.log(`[audio] часы звука перепривязаны, расхождение ${Math.round(drift)} мс`);
           driftLogged = true;
@@ -1238,12 +1943,181 @@ export async function startAudioCapture(handle, onPcm) {
       } else {
         driftLogged = false; // расхождение ушло — следующая перепривязка снова сообщается
       }
-      window.__dionPcm(btoa(String.fromCharCode(...new Uint8Array(i16.buffer))), Math.round(tEnd));
+      window.__dionPcm(
+        btoa(String.fromCharCode(...new Uint8Array(i16.buffer))),
+        Math.round(tEnd),
+      );
     };
-    source.connect(worklet);
     await ctx.resume();
-    window.__dionCtx = ctx; // держим контекст, чтобы его не собрал GC
+
+    const st = {
+      source: null,     // MediaStreamSource текущего входа (единственный у worklet)
+      track: null,      // живой трек текущего входа
+      stream: null,     // MediaStream текущего входа — тот же объект, что под <audio>
+                        // (слушатели навешаны именно на него, DION их и дёргает)
+      busy: false,      // переподключение идёт — одно за раз
+      stopping: false,  // штатная очистка начата (stop-промис создан)
+      stopPromise: null, // общий промис очистки: повторный вызов ждёт его же
+      stalled: false,   // эпизод «нет трека»: stalled уже сообщено
+      lastStalledAt: 0, // когда сообщено последнее stalled (тормозит повторы)
+      poll: null,       // интервал опроса входа
+    };
+
+    // События восстановления — в Node (журнал встречи); имя __dionAudioEvent
+    // — контракт exposeFunction в startAudioCapture.
+    const emit = (reason) => {
+      if (window.__dionAudioEvent) window.__dionAudioEvent({ reason, t: Date.now() }).catch(() => {});
+    };
+
+    // Быстрый путь смерти трека: «ended» — переподключение сразу, без ожидания опроса.
+    const onTrackEnded = () => void reconnect('track_ended');
+    // Слушатели потока-источника: выписали наш трек / вписали другой — повод
+    // проверить вход немедленно, не дожидаясь опроса.
+    const onStreamChanged = () => void reconnect('src_change');
+
+    // Отсоединить текущий вход: снять слушателей, разорвать цепь источника,
+    // сбросить буфер процесса. Единый контекст и worklet при этом живы.
+    const detach = () => {
+      const { source, track, stream } = st;
+      st.source = st.track = st.stream = null;
+      try { if (track) track.removeEventListener('ended', onTrackEnded); } catch {}
+      try {
+        if (stream) {
+          stream.removeEventListener('removetrack', onStreamChanged);
+          stream.removeEventListener('addtrack', onStreamChanged);
+        }
+      } catch {}
+      try { if (source) source.disconnect(); } catch {}
+      worklet.port.postMessage({ kind: 'reset' });
+    };
+
+    // Подключить живой трек: новый MediaStreamSource поверх ЕДИНСТВЕННОГО worklet.
+    // Источник — трек, а не поток: MediaStreamSource поверх MediaStream при смене
+    // трека внутри потока продолжает отдавать «предысторию» старого трека
+    // (проверено офлайн-стендом); поверх отдельного трека буфера нет.
+    const attach = ({ track, stream }) => {
+      const source = ctx.createMediaStreamSource(new MediaStream([track]));
+      source.connect(worklet);
+      track.addEventListener('ended', onTrackEnded);
+      st.source = source;
+      st.track = track;
+      st.stream = stream;
+      if (st.stream) {
+        st.stream.addEventListener('removetrack', onStreamChanged);
+        st.stream.addEventListener('addtrack', onStreamChanged);
+      }
+      return true;
+    };
+
+    // Переподключение: одно за раз. Старый вход гасится до подключения нового
+    // (дублей чанков нет). Трека нет — остаёмся отсоединёнными и ждём следующего
+    // опроса; обрыв звука сообщаем одним событием stalled на эпизод, повторные
+    // сообщения не чаще STALLED_RETRY_MS.
+    const reconnect = async (reason) => {
+      if (st.stopping || st.busy) return;
+      st.busy = true;
+      try {
+        const input = liveInput();
+        if (!input || !input.track) {
+          detach();
+          const now = Date.now();
+          if (!st.stalled || now - st.lastStalledAt >= STALLED_RETRY_MS) {
+            st.stalled = true;
+            st.lastStalledAt = now;
+            emit('stalled');
+          }
+          return;
+        }
+        detach();
+        attach(input);
+        st.stalled = false;
+        emit(reason);
+      } catch {
+        // attach упал (например гонка с остановкой трека): остаёмся отсоединёнными,
+        // следующий опрос попробует снова
+        detach();
+      } finally {
+        st.busy = false;
+      }
+    };
+
+    // Опрос входа (делает страница, Node не вызывает evaluate в цикле): смена
+    // srcObject в Chromium не даёт событий вовсе — это главный путь восстановления.
+    // Каждый тик выбирает живой трек; identity не изменилась и трек жив — ничего
+    // не делаем (тишина при живом треке — пауза встречи, не переподключение).
+    st.poll = setInterval(() => {
+      if (st.stopping || st.busy) return;
+      const input = liveInput();
+      if (input && input.track === st.track && input.track !== null) return;
+      void reconnect('src_change');
+    }, POLL_MS);
+
+    attach(liveInput());
+
+    // Штатная очистка. Общий stop-промис: первый вызов создаёт его СИНХРОННО
+    // (интервал снят и подача отключена до первого await — асинхронных окон нет),
+    // повторный ждёт тот же промис и отдаёт тот же результат — идемпотентность
+    // из конструкции. Успех НЕ требует, чтобы звук когда-либо приходил.
+    // На заглушку window.__dionStopCapture (её в коде быть не должно) стенд реагирует
+    // поимённо — evaluate в stop() упадёт, и красный контроль поймает подмену.
+    // Число созданных контекстов/графов runtime не считает: страницу перехватывает
+    // стенд (см. tools/eval-audio-capture-reconnect.mjs).
+    window.__dionStopCapture = () => {
+      if (st.stopPromise) return st.stopPromise;
+      st.stopping = true;
+      clearInterval(st.poll);
+      st.poll = null;
+      // Звук шёл — факт процесса (только для журнала). Спрашиваем ДО отключения
+      // и НЕ общаемся с портом во время и после close: процесс мёртв после
+      // закрытия контекста, а «после stop чанков нет» доказывает стенд PCM.
+      const askState = () => new Promise((resolve) => {
+        const on = (ev) => {
+          if (ev.data && ev.data.kind === 'state') {
+            clearTimeout(timer);
+            worklet.port.removeEventListener('message', on);
+            resolve(ev.data.wasActive === true);
+          }
+        };
+        const timer = setTimeout(() => {
+          worklet.port.removeEventListener('message', on);
+          resolve(null); // ответа нет — не спрашиваем больше и не считаем ошибкой
+        }, 600);
+        worklet.port.addEventListener('message', on);
+        worklet.port.postMessage({ kind: 'state' });
+      });
+      st.stopPromise = (async () => {
+        const wasActive = await askState();
+        detach();
+        worklet.port.onmessage = null;
+        try { mute.disconnect(); } catch {}
+        try { worklet.disconnect(); } catch {}
+        // ctx.close — ровно один раз; ждём именно его, фактическое состояние
+        // читаем из ctx.state после резолва (закрытый контекст отдаёт 'closed').
+        if (ctx.state !== 'closed') await ctx.close().catch(() => {});
+        return {
+          stopped: true,
+          pollCleared: st.poll === null,
+          ctxState: ctx.state, // фактическое состояние контекста после close
+          wasActive,           // вызывался ли process до отключения (в журнал; не условие успеха)
+        };
+      })();
+      return st.stopPromise;
+    };
+    // Держим удержатели, пока очистка не выполнена (GC не собрал контекст в бою).
+    window.__dionStopCapture.ctx = ctx;
+    window.__dionStopCapture.worklet = worklet;
     return true;
-  }, WORKLET_CODE);
+  }, { workletCode: WORKLET_CODE });
   if (!started) throw new Error('[browser] нет входящего <audio> для захвата');
+
+  return async () => {
+    // Зовём по имени: заглушка вместо реальной очистки (window.__dionStopCapture
+    // отсутствует) — ошибка evaluate, очистка не подтверждена.
+    const res = await handle.page.evaluate(() =>
+      window.__dionStopCapture()).catch(() => null);
+    // Условия успеха — только снятый опрос и закрытый контекст: тишина на входе
+    // остановке не мешает.
+    return !!res && res.stopped === true && res.pollCleared === true
+      && res.ctxState === 'closed';
+  };
 }

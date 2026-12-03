@@ -4,7 +4,7 @@
 import { mkdirSync } from 'node:fs';
 import { config, resolveMeetingDir } from './src/lib/config.mjs';
 import { createJournal } from './src/lib/journal.mjs';
-import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, startParticipantWatch, getMeetingTitle, installShow, installChat, JoinFailed } from './src/browser.mjs';
+import { joinMeeting, leaveMeeting, startAudioCapture, startSpeakerWatch, startParticipantWatch, getMeetingTitle, getPresenterName, installShow, installChat, JoinFailed } from './src/browser.mjs';
 import { createSegmenter } from './src/segmenter.mjs';
 import { createTranscriber } from './src/transcriber.mjs';
 import { createSpeaker } from './src/speaker.mjs';
@@ -146,6 +146,7 @@ async function flushChronicler() {
 // Повторный вызов ждёт тот же промис.
 const SHUTDOWN_DEADLINE_MS = 20000;
 let handle = null;
+let stopAudioCapture = null; // создаётся после входа; штатная очистка захвата при выходе (R-1)
 let seg = null; // создаётся после входа; отдаёт незаконченную фразу при выходе
 let flushSpeakers = null; // создаётся после входа; закрывает открытые интервалы green-frame
 let presenter = null; // создаётся после входа; выключает Показ при выходе
@@ -175,6 +176,15 @@ function shutdown(reason) {
           presenter.stop(),
           new Promise((resolve) => setTimeout(resolve, 6000)),
         ]).catch((err) => log(`presenter.stop: ${err.message}`));
+      }
+      // Захват гасим до остального: интервал опросов снят, узлы отключены, контекст
+      // закрыт (stop ждёт ctx.close); колбэки захвата после stopping всё равно молчат.
+      if (stopAudioCapture) {
+        await Promise.race([
+          stopAudioCapture(),
+          new Promise((resolve) => setTimeout(resolve, 3000)),
+        ]).then((ok) => { if (ok !== true) log('очистка захвата не подтверждена'); })
+          .catch((err) => log(`stopAudioCapture: ${err.message}`));
       }
       seg?.flush();
       await drainTranscriber();
@@ -257,6 +267,13 @@ seg = createSegmenter({
 
 // Запуск захвата после входа: не удалось — встреча не состоялась, выходим с кодом 1.
 try {
+  handle.onAudioEvent = (ev) => {
+    // События восстановления захвата (R-1) — в журнал встречи (FR-14):
+    // src_change/track_ended → capture.reconnected, stalled → capture.stalled.
+    const type = ev.reason === 'stalled' ? 'capture.stalled' : 'capture.reconnected';
+    log(`захват звука: ${type} (${new Date(ev.t).toISOString()})`);
+    journal.append(type, { reason: ev.reason, t0: ev.t });
+  };
   await startAudioCapture(handle, (samples, tEnd) => {
     if (stopping) return;
     try {
@@ -264,7 +281,7 @@ try {
     } catch (err) {
       log(`ошибка сегментации: ${err.message}`);
     }
-  });
+  }).then((stop) => { stopAudioCapture = stop; });
 
   // Показ по Команде (Эпик 4, истории 4.1/4.2): canvas вместо экрана, демонстрация
   // содержимого по show_tasks / chronology. Не удалось установить — встреча продолжается без Показа.
@@ -277,6 +294,13 @@ try {
         log: (msg) => console.log(`[presenter] ${msg}`),
         show,
         buildShow,
+        // Имя показывающего для отказа FR-13 (история 7.4); DION его не отдаёт — null.
+        presenterName: () => getPresenterName(handle, config.GUEST_NAME, (msg) => console.log(`[show] ${msg}`)),
+        // Живой экран (история 7.1): live=true при LIVE_BOARD=1 (умолчание) — без
+        // таймера и с автообновлением; live=false (LIVE_BOARD=0) — прежний режим
+        // Эпика 4: Показ держится 30 с и гаснет, ручное добавление включает экран
+        // (FR-9), автообновления нет.
+        live: config.LIVE_BOARD,
         silent: config.SILENT,
       });
     } catch (err) {

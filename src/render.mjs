@@ -67,6 +67,7 @@ const COMMAND_ACTIONS = {
   show_tasks: 'показать задачи',
   add_task: 'добавить задачу',
   chronology: 'хронология',
+  close_task: 'закрыть задачу',
 };
 
 // epoch ms → «HH:MM» локального времени (для хронологии).
@@ -93,31 +94,93 @@ function dueDate(state, task) {
   return resolveDue(task.due, base ?? Date.now())?.date ?? null;
 }
 
-// Секция «Highlights» для show_tasks и chronology: хайлайты в порядке появления,
-// meta — время «HH:MM». Пусто — один item-заглушка.
+// Секция «Highlights» для прежних видов show_tasks и chronology (LIVE_BOARD=0):
+// хайлайты в порядке появления, meta — время «HH:MM». Пусто — один item-заглушка.
 function highlightSection(state) {
+  return { title: 'Highlights', items: highlightItems(state) };
+}
+
+// Items хайлайтов в порядке появления, meta — время «HH:MM». Пусто — заглушка.
+function highlightItems(state) {
   const items = state.highlights.map((h) => ({ text: `• ${h.text}`, meta: fmtClock(h.t) }));
   if (!items.length) items.push({ text: 'Пока нет', meta: '' });
-  return { title: 'Highlights', items };
+  return items;
+}
+
+// Items Задач для секции «Задачи» обоих видов. Открытые по порядку, под ними
+// закрытые с пометкой «выполнено» (FR-14/FR-18); нумерация закрытых продолжает
+// открытые: тот же Список, нижняя часть (FR-16).
+// Тип задачи (FR-8): из разговора или добавленная Командой.
+// Срок — краткая календарная дата; если свести нельзя — исходная формулировка.
+// Закрытые (замечание ревью 7.5): ответственный, срок и тип остаются в meta
+// вместе с пометкой «выполнено · <время>» — закрытие не стирает карточку.
+// Закрытость — явное поле closed (история 7.2): раскладка общего кадра выбирает
+// им масштаб по одним открытым, не разбирая текст meta. В прежних видах поле
+// остаётся служебным (сборка общего кадра не менялась).
+function taskItems(state) {
+  const all = [...state.tasks.values()];
+  const open = all.filter((t) => t.closedAt === null);
+  const closed = all.filter((t) => t.closedAt !== null);
+  const taskItem = (task, i, done) => {
+    const kind = task.origin === 'manual' ? 'ручная' : 'авто';
+    const date = dueDate(state, task);
+    const due = date ? formatShort(date) : task.due;
+    const meta = `${task.owner} · ${due} · ${kind}`;
+    return {
+      text: `${i + 1}. ${upperFirst(task.text)}`,
+      meta: done ? `${meta} · выполнено · ${fmtClock(task.closedAt)}` : meta,
+      closed: done === true,
+    };
+  };
+  const items = open.map((task, i) => taskItem(task, i, false));
+  closed.forEach((task, i) => items.push(taskItem(task, open.length + i, true)));
+  if (!items.length) items.push({ text: 'Задач пока нет', meta: '', closed: false });
+  return items;
+}
+
+function taskSection(state) {
+  return { title: 'Задачи', items: taskItems(state) };
+}
+
+// Items секции «Хронология» общего кадра (история 7.2): цель, темы, выполненные
+// задачи (FR-14/FR-18 — закрытые попадают в Хронологию со временем закрытия,
+// как в protocol.md). Пустая Хронология — явное сообщение (строка-заглушка).
+function chronologyItems(state) {
+  const items = [{ text: `Цель: ${state.goal || 'не определена'}`, meta: '' }];
+  for (const topic of state.topics) items.push({ text: `Тема: ${topic.title}`, meta: fmtClock(topic.t) });
+  const closed = [...state.tasks.values()].filter((t) => t.closedAt !== null).sort((a, b) => a.closedAt - b.closedAt);
+  for (const task of closed) items.push({ text: `Выполнено: ${upperFirst(task.text)}`, meta: fmtClock(task.closedAt) });
+  if (items.length === 1 && !state.goal) items.push({ text: 'Хронология пока пуста', meta: '' });
+  return items;
+}
+
+// Общий кадр Живого экрана (история 7.2, FR-16): секции по порядку —
+// «Задачи» (открытые, под ними закрытые с пометкой «выполнено»), «Хронология»
+// (цель, темы, выполненные задачи), «Хайлайты». Пустая Хронология — явное
+// сообщение, а не пустое место. Кадр строится и на Команду «Хронология»
+// (отдельный вид при Живом экране не включается, 7.3); прежние виды
+// show_tasks/chronology с таймером живут в режиме LIVE_BOARD=0.
+// Флаг commonFrame отмечает общий кадр для отрисовки (src/browser.mjs): для него
+// свой путь раскладки с приоритетом открытых задач; прежние виды флага не несут.
+function buildLiveBoard(state) {
+  return {
+    commonFrame: true,
+    sections: [
+      taskSection(state),
+      { title: 'Хронология', items: chronologyItems(state) },
+      { title: 'Хайлайты', items: highlightItems(state) },
+    ],
+  };
 }
 
 export function buildShow(state, action) {
+  // Живой экран (история 7.2): show_tasks и chronology — один общий кадр.
+  if (action === 'live_board') return buildLiveBoard(state);
+
   if (action === 'show_tasks') {
-    // «Задачи»: все задачи по порядку; meta — «ответственный · срок · тип».
-    const tasks = [...state.tasks.values()];
-    const taskItems = tasks.map((task, i) => {
-      // Тип задачи (FR-8): из разговора или добавленная Командой.
-      const kind = task.origin === 'manual' ? 'ручная' : 'авто';
-      // Срок — краткая календарная дата; если свести нельзя — исходная формулировка.
-      const date = dueDate(state, task);
-      const due = date ? formatShort(date) : task.due;
-      return {
-        text: `${i + 1}. ${upperFirst(task.text)}`,
-        meta: `${task.owner} · ${due} · ${kind}`,
-      };
-    });
-    if (!taskItems.length) taskItems.push({ text: 'Задач пока нет', meta: '' });
-    return { sections: [{ title: 'Задачи', items: taskItems }, highlightSection(state)] };
+    // Прежний вид с таймером (LIVE_BOARD=0, Эпик 4): открытые, под ними закрытые
+    // (общая логика taskItems), справа — хайлайты.
+    return { sections: [taskSection(state), highlightSection(state)] };
   }
 
   // chronology: цель, темы, хайлайты — все без ограничений, влезет решают при отрисовке.
@@ -145,17 +208,23 @@ export function buildChatText(state, kind, extra = {}) {
     const due = date ? formatShort(date) : task.due;
     return `${i + 1}. ${upperFirst(task.text)} — ${task.owner} — ${due}`;
   };
-  // Блок «Задачи:» — общий для tasks и summary; пустой список — «Задач пока нет.»
+  // Блок «Задачи:» — общий для tasks и summary; пустой список — «Задач пока нет.».
+  // Закрытые (FR-18/FR-14) — с пометкой «выполнено», в общем списке после открытых.
   const taskBlock = () => {
-    const tasks = [...state.tasks.values()];
+    const all = [...state.tasks.values()];
+    const open = all.filter((t) => t.closedAt === null);
+    const closed = all.filter((t) => t.closedAt !== null);
     const lines = ['Задачи:'];
-    if (!tasks.length) {
+    if (!all.length) {
       lines.push('Задач пока нет.');
       return lines;
     }
-    tasks.forEach((task, i) => {
+    open.forEach((task, i) => {
       const mark = task.origin === 'manual' ? ' (ручная)' : '';
       lines.push(`${taskLine(task, i)}${mark}`);
+    });
+    closed.forEach((task, i) => {
+      lines.push(`${taskLine(task, open.length + i)} — выполнено`);
     });
     return lines;
   };
@@ -185,8 +254,21 @@ export function buildChatText(state, kind, extra = {}) {
       const index = Math.max(0, tasks.findIndex((t) => t.id === task.id));
       return `Добавил: ${taskLine({ ...task, text: upperFirst(task.text ?? ''), owner: task.owner ?? 'не указан', due: task.due ?? 'не указан' }, index)}`;
     }
-    case 'rejected':
-      return `Не выполнил команду: ${extra.reason ?? ''}`;
+    case 'task_closed': {
+      // FR-18 (история 7.5): подтверждение закрытия — «Выполнил: <суть>».
+      const task = extra.task ?? {};
+      return `Выполнил: ${upperFirst(task.text ?? '')}`;
+    }
+    // FR-11 (история 7.4): ответ на любую отклонённую Команду — короткая причина.
+    // Отказ «экран занят» (FR-13) имеет свою формулировку: с именем показывающего
+    // («показывает <имя>») или безымянная («участник показывает свой экран»).
+    case 'rejected': {
+      const reason = String(extra.reason ?? '');
+      const shows = /^показывает (.+)$/.exec(reason);
+      if (shows) return `Не могу начать демонстрацию, так как ${shows[1]} показывает свой экран`;
+      if (reason === 'участник показывает свой экран') return 'Не могу начать демонстрацию, так как участник показывает свой экран';
+      return `Не выполнил команду: ${reason}`;
+    }
     case 'summary':
       return [
         'Итоги встречи',
@@ -223,13 +305,15 @@ function renderProtocol(state) {
     '',
   ];
   if (state.tasks.size) {
-    lines.push('| Суть | Ответственный | Срок | Тип |', '| --- | --- | --- | --- |');
+    lines.push('| Суть | Ответственный | Срок | Тип | Статус |', '| --- | --- | --- | --- | --- |');
     for (const task of state.tasks.values()) {
       const kind = task.origin === 'manual' ? 'ручная' : 'авто';
       // Срок — формулировка из разговора плюс точная дата в скобках, если она выводится.
       const date = dueDate(state, task);
       const due = date ? `${task.due} (${formatFull(date)})` : task.due;
-      lines.push(`| ${cell(upperFirst(task.text))} | ${cell(task.owner)} | ${cell(due)} | ${kind} |`);
+      // FR-14/FR-18: закрытая Задача остаётся в Списке с пометкой «выполнено».
+      const status = task.closedAt !== null ? `выполнено (${fmtClock(task.closedAt)})` : 'открыта';
+      lines.push(`| ${cell(upperFirst(task.text))} | ${cell(task.owner)} | ${cell(due)} | ${kind} | ${status} |`);
     }
   } else {
     lines.push('Задач пока нет.');
@@ -260,6 +344,22 @@ function renderProtocol(state) {
   } else {
     lines.push('пока нет');
   }
+  // FR-14/FR-18: закрытые Задачи попадают в Хронологию со временем закрытия.
+  lines.push(
+    '',
+    '### Выполненные задачи',
+    '',
+  );
+  const closedTasks = [...state.tasks.values()].filter((t) => t.closedAt !== null);
+  if (closedTasks.length) {
+    closedTasks
+      .sort((a, b) => a.closedAt - b.closedAt)
+      .forEach((task) => {
+        lines.push(`- ${fmtClock(task.closedAt)} — ${upperFirst(task.text)} (${task.id})`);
+      });
+  } else {
+    lines.push('пока нет');
+  }
   lines.push(
     '',
     '## Журнал команд',
@@ -278,7 +378,13 @@ function renderProtocol(state) {
         lines.push(`- ${time} — показано на экране${lat}${link}`);
       } else if (ev.type === 'show.stopped') {
         lines.push(`- ${time} — Показ выключен`);
+      } else if (ev.type === 'show.updated') {
+        // Живой экран перерисован сам (история 7.1, FR-16): событие и задержка (NFR-7).
+        const lat = Number.isFinite(ev.latencyMs) ? ` (задержка ${(ev.latencyMs / 1000).toFixed(1).replace('.', ',')} с)` : '';
+        lines.push(`- ${time} — кадр обновлён: ${ev.event ?? ''}${lat}`);
       } else if (ev.type === 'show.deferred') {
+        // Снятый тип (история 7.4): встречается только в старых журналах (Эпик 4),
+        // строка сохранена, чтобы Протокол восстановленной встречи не отличался.
         lines.push(`- ${time} — экран занят другим участником, ответ ждёт`);
       } else if (ev.type === 'chat.sent') {
         // Ответ в чат (Эпик 6): текст не повторяем — он в событии журнала.
@@ -357,6 +463,7 @@ export function createRender({ journal, dir, log }) {
     'task.extracted',
     'task.updated',
     'task.added',
+    'task.closed',
     'goal.set',
     'topic.started',
     'highlight.added',
@@ -364,6 +471,7 @@ export function createRender({ journal, dir, log }) {
     'command.rejected',
     'show.started',
     'show.stopped',
+    'show.updated',
     'show.deferred',
     'chat.sent',
     'chat.received',
@@ -380,5 +488,5 @@ export function createRender({ journal, dir, log }) {
     }
   });
 
-  return { renderNow };
+  return { renderNow, scheduleRender };
 }

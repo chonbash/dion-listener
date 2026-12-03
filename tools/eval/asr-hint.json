@@ -1,0 +1,97 @@
+{
+  "hint": "В русскоязычной встрече могут прозвучать обращения «Эй, ты, любезный друг» или «Любезный друг». Записывай только реально произнесённое.",
+  "note": "Размеченный набор истории 8.2. Звук синтетический (Qwen3-TTS), генерируется tools/asr-hint-samples.mjs; звук встречи не используется (AD-7). expect: hit — Активатор и действие должны найтись, miss — Активатора быть не должно. kind: activator_start / activator_mid / activator_variant / negative. dist — тип искажения звука (шум/пауза/клипы), наложенного обработкой PCM в tools/asr-hint-samples.mjs; стенд считает словоизменение ASR отдельно на чистых и искажённых.",
+  "samples": [
+    {
+      "id": "pos-start-show",
+      "kind": "activator_start",
+      "expect": "hit",
+      "action": "show_tasks",
+      "text": "Эй, ты, любезный друг, покажи задачи.",
+      "dist": "шум+пауза"
+    },
+    {
+      "id": "pos-start-add",
+      "kind": "activator_start",
+      "expect": "hit",
+      "action": "add_task",
+      "taskText": "Иван подготовит отчёт к пятнице",
+      "text": "Эй, ты, любезный друг, добавь задачу: Иван подготовит отчёт к пятнице.",
+      "dist": "шум+пауза"
+    },
+    {
+      "id": "pos-start-chrono",
+      "kind": "activator_start",
+      "expect": "hit",
+      "action": "chronology",
+      "text": "Эй, ты, любезный друг, хронология.",
+      "dist": "позитивные клипы"
+    },
+    {
+      "id": "pos-start-close",
+      "kind": "activator_start",
+      "expect": "hit",
+      "action": "close_task",
+      "closeText": "рассылка",
+      "text": "Эй, ты, любезный друг, задача выполнена: рассылка.",
+      "dist": "негативные клипы"
+    },
+    {
+      "id": "pos-mid-show",
+      "kind": "activator_mid",
+      "expect": "hit",
+      "action": "show_tasks",
+      "text": "Так, итак, эй ты любезный друг покажи задачи.",
+      "dist": "шум+пауза"
+    },
+    {
+      "id": "pos-mid-add",
+      "kind": "activator_mid",
+      "expect": "hit",
+      "action": "add_task",
+      "taskText": "мария проверит цифры",
+      "text": "Прежде чем продолжить, эй ты любезный друг добавь задачу: мария проверит цифры.",
+      "dist": "шум+пауза"
+    },
+    {
+      "id": "pos-variant",
+      "kind": "activator_variant",
+      "expect": "hit",
+      "action": "show_tasks",
+      "text": "Любезный друг, покажи задачи.",
+      "dist": "клипы оба"
+    },
+    {
+      "id": "neg-beloved-friend",
+      "kind": "negative",
+      "expect": "miss",
+      "text": "Он оказался мне любимым другом.",
+      "dist": "шум"
+    },
+    {
+      "id": "neg-loved-during",
+      "kind": "negative",
+      "expect": "miss",
+      "text": "Мы любимые друзья этого клуба.",
+      "dist": "клипы оба"
+    },
+    {
+      "id": "neg-plain",
+      "kind": "negative",
+      "expect": "miss",
+      "text": "Коллеги, давайте обсудим бюджет на следующий квартал."
+    },
+    {
+      "id": "neg-task-talk",
+      "kind": "negative",
+      "expect": "miss",
+      "text": "Задача выполнена полностью, все всё сдали вовремя."
+    },
+    {
+      "id": "neg-courteous",
+      "kind": "negative",
+      "expect": "miss",
+      "text": "Это был любезный жест со стороны партнёров."
+    }
+  ]
+}

@@ -2,11 +2,21 @@
 // Только fetch/FormData/Blob из Node (без npm-зависимостей). Модели берутся из config явными
 // идентификаторами (AD-4). Ошибку вызова не глотает — её превращает в model.error вызывающий (AD-9).
 
+// Системная подсказка распознавателю (история 8.1): точная фраза Активатора и вариант.
+// Поле `prompt` эндпоинта /v1/audio/transcriptions (mlx-serve 26.11.2, Qwen3-ASR-1.7B-8bit)
+// сервер принимает и передаёт модели (проверка 19.11.2026: prompt с названием языка меняет
+// язык расшифровки), но на корректном русском входе эффект на слове «любезный» не заметен:
+// ASR и без подсказки слышит его верно. Ошибок и задержки подсказка не добавляет.
+export const ACTIVATOR_HINT =
+  'В русскоязычной встрече могут прозвучать обращения «Эй, ты, любезный друг» или «Любезный друг». Записывай только реально произнесённое.';
+
 // Распознавание речи: wav (Buffer) → текст. POST /v1/audio/transcriptions (multipart).
+// config.asrHint === 'on' — слать подсказку ACTIVATOR_HINT в поле prompt (история 8.1).
 export async function transcribe(config, wavBuffer, { timeoutMs = 10000 } = {}) {
   const form = new FormData();
   form.append('model', config.ASR_MODEL);
   form.append('language', 'ru');
+  if (config.ASR_HINT === 'on') form.append('prompt', ACTIVATOR_HINT);
   form.append('file', new Blob([wavBuffer], { type: 'audio/wav' }), 'phrase.wav');
   let res;
   try {

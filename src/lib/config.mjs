@@ -32,6 +32,15 @@ export const config = {
   ASR_URL: process.env.ASR_URL || 'http://host.docker.internal:11234',
   LLM_MODEL: process.env.LLM_MODEL || 'ddalcu/Qwen3.8-Flash-Next-MLX-Serve-mixed-4-8bit',
   ASR_MODEL: process.env.ASR_MODEL || 'mlx-community/Qwen3-ASR-1.7B-8bit',
+  // Автозакрытие Задачи из речи (история 7.6, FR-18): 'on' — Экстрактор пишет
+  // task.closed {source:'speech'}; 'off' (по умолчанию) — закрытие только Командой (7.5).
+  // Автоматическое закрытие по умолчанию выключено до приёмки: на стенде 20.11.2026
+  // 0 ложных достигнуто ценой полноты 0/4 (SM-C4 с полезной полнотой не пройден).
+  CLOSE_FROM_SPEECH: process.env.CLOSE_FROM_SPEECH === 'on' ? 'on' : 'off',
+  // Подсказка распознавателю (история 8.1): 'on' — слать фразу Активатора в поле prompt
+  // ASR, 'off' (по умолчанию) — не слать. Эффект подсказки на корректном русском не доказан
+  // (замеры 19.11.2026, mlx-serve 26.11.2), по умолчанию выключена.
+  ASR_HINT: process.env.ASR_HINT === 'on' ? 'on' : 'off',
   // 0 — без лимита времени (слушать, пока не уйдут участники или не придёт сигнал).
   LISTEN_SECONDS: Number(process.env.LISTEN_SECONDS || 0),
   // Сколько секунд ждать после ухода последнего участника (остался только бот).
@@ -43,6 +52,10 @@ export const config = {
   SILENT: ['1', 'true'].includes(String(process.env.SILENT ?? '').trim().toLowerCase()),
   // Итог встречи в чат при выходе из тихого режима (по умолчанию false — в тишине молчит).
   SILENT_SUMMARY: ['1', 'true'].includes(String(process.env.SILENT_SUMMARY ?? '').trim().toLowerCase()),
+  // Живой экран (история 7.1, FR-16): Показ по Команде висит до конца встречи и
+  // обновляется сам. '0' или 'false' (без регистра) — прежний режим Эпика 4: ответ
+  // на команду держится 30 с и гаснет. По умолчанию true.
+  LIVE_BOARD: !['0', 'false'].includes(String(process.env.LIVE_BOARD ?? '').trim().toLowerCase()),
   OUT_ROOT,
   room,
   // Текст ошибки парсинга ROOM_URL (null, если ссылка корректна).

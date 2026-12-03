@@ -46,15 +46,39 @@ export function createSpeaker({ config, journal, log }) {
   const llmQueue = []; // очереди вывода по смыслу: по одному вызову llm за раз
   let llmRunning = false;
 
-  // Интервалы и имена восстанавливаем из журнала (AD-2): обработчик подписывается после
-  // восстановления, и события прошлой встречи до подписки до него не доходят.
-  for (const ev of journal.events()) {
+  // Единый снимок журнала (AD-2): обработчик подписывается после восстановления, и события
+  // прошлой встречи до подписки до него не доходят, — интервалы, имена и восстановление
+  // говорящего (R-2) берём из одного снимка.
+  const snapshot = journal.events();
+  for (const ev of snapshot) {
     if (ev.type !== 'speaker.active') continue;
     const { name, start, end } = ev;
     if (!name || typeof start !== 'number' || typeof end !== 'number') continue;
     knownNames.add(name);
     if (!intervals.has(name)) intervals.set(name, []);
     intervals.get(name).push({ start, end });
+  }
+
+  // Восстановление говорящего после перезапуска (R-2): старые phrase.recognized без
+  // speaker.resolved решаем по сохранённым интервалам индикатора. Только однозначные
+  // (без llm); неоднозначные остаются как есть. Дедуп по phraseT — по снимку до
+  // подписки, поэтому добавленные события обратно в pending не попадают; сами старые
+  // фразы в pending не кладём — они не дождутся своей дедлайновой очереди и висели бы вечно.
+  {
+    const resolvedT = new Set();
+    for (const ev of snapshot) if (ev.type === 'speaker.resolved') resolvedT.add(ev.phraseT);
+    let restored = 0;
+    for (const ev of snapshot) {
+      if (ev.type !== 'phrase.recognized') continue;
+      if (resolvedT.has(ev.t)) continue;
+      resolvedT.add(ev.t); // дубль phraseT решаем один раз
+      if (typeof ev.start !== 'number' || typeof ev.end !== 'number') continue;
+      const outcome = resolveByIndicator(ev);
+      if (!outcome) continue;
+      journal.append('speaker.resolved', { phraseT: ev.t, name: outcome.name, source: 'indicator' });
+      restored++;
+    }
+    if (restored) log(`восстановлено по индикатору: ${restored}`);
   }
 
   journal.subscribe('*', (ev) => {

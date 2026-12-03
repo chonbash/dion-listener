@@ -25,7 +25,8 @@ export function reduce(events) {
     leftAt: null,
     // Фразы: {t, start, end, text, speaker, speakerSource}; speaker дозаполняется speaker.resolved.
     phrases: [],
-    // id → задача {id, text, owner, due, origin}; неизвестные поля — строка «не указан».
+    // id → задача {id, text, owner, due, origin, closedAt}; неизвестные поля — строка «не указан».
+    // closedAt: null — открыта, epoch ms — закрыта как выполненная (FR-18, task.closed).
     tasks: new Map(),
     // Внутренний индекс: t фразы → фраза, чтобы speaker.resolved не искал линейно (NFR-5).
     // В возвращаемое состояние не входит (см. конец функции).
@@ -96,6 +97,7 @@ export function reduce(events) {
           owner: ev.owner ?? 'не указан',
           due: ev.due ?? 'не указан',
           origin: ev.origin ?? (ev.type === 'task.added' ? 'manual' : 'auto'),
+          closedAt: null,
         });
         break;
 
@@ -107,6 +109,15 @@ export function reduce(events) {
             if (ev[key] !== undefined) task[key] = ev[key];
           }
         }
+        break;
+      }
+
+      case 'task.closed': {
+        // FR-18: закрытие по id; отсутствующую задачу не создаём. Закрытие
+        // необратимо: повторное task.closed для уже закрытой игнорируется —
+        // так replay журнала (перезапуск, AD-2) не даёт дублей и вторых ответов.
+        const task = state.tasks.get(ev.id);
+        if (task && task.closedAt === null) task.closedAt = ev.t;
         break;
       }
 
@@ -127,6 +138,10 @@ export function reduce(events) {
       case 'command.rejected':
       case 'show.started':
       case 'show.stopped':
+      // show.updated (история 7.1) — перерисовка Живого экрана: в журнал команд
+      // Протокола не входит, кадры обновляются часто и это не команды.
+      // show.deferred пишется только старыми журналами (Эпик 4): тип снят историей
+      // 7.4, но свёртка читает его, чтобы Протокол восстановленной встречи не молчал.
       case 'show.deferred':
       // Чат встречи (Эпик 6): ответы бота и сообщения участников — тоже журнал команд.
       case 'chat.sent':

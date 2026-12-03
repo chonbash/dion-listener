@@ -7,7 +7,7 @@
 // silent (тихий режим): команды Показа (show_tasks, chronology) отклоняются сразу —
 // экран бот не показывает; «добавь задачу» работает как обычно.
 // Команды из чата (Эпик 6, история 6.2): тот же silent; парсит parseChatCommand.
-import { findActivator, parseAction, parseAddTaskText, normalize, parseChatCommand } from './lib/command.mjs';
+import { findActivator, parseAction, parseAddTaskText, parseCloseTaskText, normalize, parseChatCommand } from './lib/command.mjs';
 
 // Сколько ждать действие после фразы «только Активатор» (от конца её звука).
 const ACTION_WAIT_MS = 6000;
@@ -35,6 +35,11 @@ export function createActivator({ journal, log, silent = false }) {
     } else if (action === 'add_task') {
       journal.append('command.recognized', { action: 'add_task', text, phraseT });
       log(`команда: add_task — «${text}»`);
+    } else if (action === 'close_task') {
+      // close_task экрана не требует (FR-18: закрытие не зависит от режима),
+      // тихий режим его не отклоняет — идёт как есть.
+      journal.append('command.recognized', { action: 'close_task', text, phraseT });
+      log(`команда: close_task — «${text}»`);
     }
   }
 
@@ -69,8 +74,13 @@ export function createActivator({ journal, log, silent = false }) {
           return;
         }
         const result = parseAction(normalize(ev.text));
-        if (result.action === 'chronology' || result.action === 'show_tasks' || result.action === 'add_task') {
-          const text = result.action === 'add_task' ? parseAddTaskText(ev.text) : ev.text;
+        if (result.action === 'chronology' || result.action === 'show_tasks' || result.action === 'add_task' || result.action === 'close_task') {
+          const text =
+            result.action === 'add_task'
+              ? parseAddTaskText(ev.text)
+              : result.action === 'close_task'
+                ? parseCloseTaskText(ev.text)
+                : ev.text;
           acceptAction(result.action, text, ev.t);
         } else {
           // Слово «задач…» без действия — Активатор так и остался без действия.
@@ -118,7 +128,12 @@ export function createActivator({ journal, log, silent = false }) {
       log(`команда отклонена: действие не распознано — «${ev.text}»`);
       return;
     }
-    const text = result.action === 'add_task' ? parseAddTaskText(ev.text) : ev.text;
+    const text =
+      result.action === 'add_task'
+        ? parseAddTaskText(ev.text)
+        : result.action === 'close_task'
+          ? parseCloseTaskText(ev.text)
+          : ev.text;
     acceptAction(result.action, text, ev.t);
   });
 
@@ -137,6 +152,8 @@ export function createActivator({ journal, log, silent = false }) {
       log(`команда из чата отклонена: действие не распознано — «${ev.text}»`);
       return;
     }
+    // close_task экрана не требует (FR-18: закрытие не зависит от режима), тихий
+    // режим его не отклоняет; следующая проверка касается только команд Показа.
     if ((parsed.action === 'show_tasks' || parsed.action === 'chronology') && silent) {
       journal.append('command.rejected', {
         text: ev.text,
