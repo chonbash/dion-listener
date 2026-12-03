@@ -38,6 +38,8 @@ docker run --rm --shm-size=1g --stop-timeout 30 -e TZ=Europe/Moscow -e ROOM_URL=
 | `SILENT`         | `0`                                                     | тихий режим: `1`/`true` — только слушает, на команды экраном не отвечает |
 | `SILENT_SUMMARY` | `0`                                                     | `1`/`true` — в тихом режиме отправлять итоги встречи в чат при выходе    |
 
+Полная инвентаризация конфигурации слушателя с подробностями — в [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+
 ## Результаты в `out/`
 
 Каждая встреча — каталог `out/<YYYYMMDD-HHMM>-<комната>/`:
