@@ -1,0 +1,99 @@
+# STATUS DEFINITIONS:
+# ==================
+# Epic Status:
+#   - backlog: Epic not yet started
+#   - in-progress: Epic actively being worked on
+#   - done: All stories in epic completed
+#
+# Story Status:
+#   - backlog: Story only exists in epic file
+#   - ready-for-dev: Story file created, ready for development
+#   - in-progress: Developer actively working on implementation
+#   - review: Implementation complete, ready for review
+#   - done: Story completed
+#
+# Retrospective Status:
+#   - optional: Can be completed but not required
+#   - done: Retrospective has been completed
+#
+# Action Item Status:
+#   - open: Committed during a retrospective, not yet addressed
+#   - in-progress: Actively being worked on
+#   - done: Completed
+#
+# WORKFLOW NOTES:
+# ===============
+# - Epic transitions to 'in-progress' automatically when its first story starts (via build's sprint sync)
+# - Stories can be worked in parallel if team capacity allows
+# - Developer typically creates the next story after the previous one is 'done' to incorporate learnings
+# - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
+# - Retrospective appends its action items to action_items; the status view surfaces open ones
+#
+# NOTE: hand-generated from _bmad-output/planning-artifacts/epics.md on 12-03-2026.
+# The sprint_plan.py parser could not read the epic file (Russian "### Эпик N:" /
+# "### История N.M:" headings do not match its English "Epic"/"Story" regexes),
+# so this file was built manually against sprint-status-template.yaml per the
+# skill's fallback path. Statuses reflect the "закрыт / в работе" table and the
+# per-story "приёмка пройдена / blocked-by-evidence" notes in epics.md.
+
+generated: 12-03-2026 19:01
+last_updated: 12-03-2026 19:01
+project: dion-listener
+project_key: NOKEY
+tracking_system: file-system
+story_location: "_bmad-output/implementation-artifacts"
+
+development_status:
+  epic-1: done
+  1-1-karkas-src-i-zhurnal: done
+  1-2-zahvat-zvuka-i-narezka: done
+  1-3-govorun-dlya-progonov: done
+  1-4-rasshifrovka: done
+  1-5-govoryashchiy: done
+  1-6-avtovyhod-i-finalizaciya: done
+  epic-1-retrospective: optional
+
+  epic-2: done
+  2-1-izvlechenie-zadach-i-stend: done
+  2-2-fonovoe-izvlechenie: done
+  2-3-cel-vstrechi-i-hronologiya: done
+  epic-2-retrospective: optional
+
+  epic-3: done
+  3-1-aktivator-i-razbor: done
+  3-2-dobav-zadachu: done
+  epic-3-retrospective: optional
+
+  epic-4: done
+  4-1-pokaz-po-komande: done
+  4-2-ne-perebivat-chuzhuyu: done
+  epic-4-retrospective: optional
+
+  epic-5: done
+  5-1-novyj-pokaz-daty-kadry: done
+  5-2-tihij-rezhim: done
+  5-3-konsolnoe-upravlenie: done
+  5-4-lokalnaya-stranica: done
+  epic-5-retrospective: optional
+
+  epic-6: done
+  6-0-proverka-gost-chat: done
+  6-1-otvety-na-komandy: done
+  6-2-komandy-iz-chata: done
+  6-3-itog-vstrechi-v-chat: done
+  epic-6-retrospective: optional
+
+  epic-7: in-progress
+  7-0-proverka-vladelec-demo: in-progress
+  7-1-pokaz-bez-tajmera: done
+  7-2-kadr-zakrytye-zadachi: done
+  7-3-ustupit-ekran: in-progress
+  7-4-otkaz-vmesto-ozhidaniya: done
+  7-5-zakrytie-komandoj: done
+  7-6-avtozakrytie-iz-rechi: backlog
+  epic-7-retrospective: optional
+
+  epic-8: done
+  8-1-podskazka-raspoznavatelyu: done
+  8-2-proverka-odinakovoe-audio: done
+  epic-8-retrospective: optional

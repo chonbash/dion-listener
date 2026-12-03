@@ -10,7 +10,7 @@
 - Не коммить в `main`: работа в ветках, слияние через PR.
 - Код генерирует только агент OpenCode на локальной Qwen: `opencode run --auto -m local/ddalcu/Qwen3.8-Flash-Next-MLX-Serve-mixed-4-8bit "<задача>"` из корня репозитория. Остальные агенты (Claude Code, Codex, DeepSeek) код не пишут — ставят OpenCode задачу, затем проверяют дифф, запускают проверку и ревьюят.
 - В Docker-образе — только агентская часть. Модели (распознавание речи, LLM) работают на хосте и вызываются по HTTP на localhost; их идентификаторы с конкретной версией прописаны в конфигурации агента явно. Не выбирать модель в рантайме и не брать `latest`.
-- Для прогонов используй тестовую комнату `dvzhdanov-1` (дефолт `ROOM_URL`).
+- Для прогонов используй тестовую комнату `dvzhdanov-agent`: передавай `ROOM_URL=https://dion.vc/event/dvzhdanov-agent` явно.
 
 ## Где что лежит
 
@@ -24,7 +24,7 @@
 ## Запуск и проверка
 
 - Запускай только через Docker (команды — в README): путь `/out` зашит в `listen.mjs`, локальный `node listen.mjs` на него не пишет.
-- Тестов, линтера и сборки нет; проверка — прогон в `dvzhdanov-1` с «говоруном» (`tools/talker.mjs`, сценарии `tools/scripts/`) и разбор `out/`; стенды точности — `tools/eval-tasks.mjs`, `tools/eval-activator.mjs`.
+- Тестов, линтера и сборки нет; проверка — прогон в `dvzhdanov-agent` с «говоруном» (`tools/talker.mjs`, сценарии `tools/scripts/`) и разбор `out/`; стенды точности — `tools/eval-tasks.mjs`, `tools/eval-activator.mjs`.
 - Код выхода `2` — вход не удался (нет входящего аудио); причину смотри по скриншотам в `out/`.
 - Версию Playwright меняй только через `ARG PLAYWRIGHT_VERSION` в `Dockerfile`: она задаёт и базовый образ, и npm-пакет, браузеры образа привязаны к версии пакета.
 - BMAD-инструментарий не в репозитории; если нет `_bmad/`, ставь: `npx bmad-method install --modules bmm --tools claude-code --communication-language Russian --document-output-language Russian`.

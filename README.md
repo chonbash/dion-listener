@@ -2,7 +2,7 @@
 
 ИИ-ассистент для встреч в [DION](https://dion.vc). Входит в комнату гостем под именем «Любезный друг (ИИ, запись)», слушает разговор и по ходу встречи ведёт протокол: расшифровку с именами говорящих, Список задач («задача — ответственный — срок»), цель встречи и хронологию. Любой участник может сказать «Эй ты, любезный друг, …» и попросить:
 
-- «…покажи задачи» — ассистент включает демонстрацию экрана со Списком задач на 30 с;
+- «…покажи задачи» — ассистент включает демонстрацию экрана со Списком задач; по умолчанию это Живой экран — он висит до конца встречи и обновляется сам по мере появления задач и решений;
 - «…добавь задачу: Пётр обновит презентацию к понедельнику» — задача попадает в список как ручная;
 - «…хронология» — на экране цель встречи, темы и решения.
 
@@ -14,6 +14,8 @@
 - mlx-serve на хосте `:11234` с моделями `ddalcu/Qwen3.8-Flash-Next-MLX-Serve-mixed-4-8bit` (LLM) и `mlx-community/Qwen3-ASR-1.7B-8bit` (ASR), без флага `--no-vision` (он отключает аудио у ASR).
 
 ## Запуск
+
+Для тестовых прогонов передавайте `ROOM_URL=https://dion.vc/event/dvzhdanov-agent`.
 
 ```sh
 docker build -t dion-listener .
@@ -34,9 +36,12 @@ docker run --rm --shm-size=1g --stop-timeout 30 -e TZ=Europe/Moscow -e ROOM_URL=
 | `LLM_MODEL`      | `ddalcu/Qwen3.8-Flash-Next-MLX-Serve-mixed-4-8bit`      | модель LLM (с версией)                   |
 | `ASR_URL`        | `http://host.docker.internal:11234`                     | адрес распознавания речи на хосте        |
 | `ASR_MODEL`      | `mlx-community/Qwen3-ASR-1.7B-8bit`                     | модель ASR (с версией)                   |
+| `ASR_HINT`       | `off`                                                   | подсказка Активатора в поле `prompt` ASR: `on` — слать, `off` — не слать (эффект на качестве не доказан, см. историю 8.1) |
+| `CLOSE_FROM_SPEECH` | `off`                                              | автозакрытие Задачи из речи (7.6): `on` — Экстрактор пишет `task.closed {source:'speech'}`, `off` — закрытие только Командой (полнота 0% на стенде, не доказано, см. историю 7.6) |
 | `OUT_ROOT`       | `/out`                                                  | корень каталогов встреч                  |
 | `SILENT`         | `0`                                                     | тихий режим: `1`/`true` — только слушает, на команды экраном не отвечает |
 | `SILENT_SUMMARY` | `0`                                                     | `1`/`true` — в тихом режиме отправлять итоги встречи в чат при выходе    |
+| `LIVE_BOARD`     | `1`                                                     | Живой экран: `0`/`false` — прежнее поведение, показ по команде держится 30 с и гаснет |
 
 ## Результаты в `out/`
 
@@ -48,7 +53,9 @@ docker run --rm --shm-size=1g --stop-timeout 30 -e TZ=Europe/Moscow -e ROOM_URL=
 - `NN-*.png` — скриншоты шагов входа;
 - `show-NN-<действие>.png` — кадры Показа (то, что видели участники; действие — `show_tasks` или `chronology`), на них ссылки из журнала команд протокола.
 
-Голос участника — фраза с Активатором; ответ появляется на экране в среднем через 1–2 с после конца фразы. Если экран уже показывает участник, ответ ждёт до 60 с, затем отклоняется — это видно в журнале команд протокола.
+Голос участника — фраза с Активатором; ответ появляется на экране в среднем через 1–2 с после конца фразы. Если экран уже показывает участник, команда отклоняется немедленно, без ожидания: причина видна в журнале команд протокола, а в чат ассистент пишет «Не могу начать демонстрацию, так как … показывает свой экран» (имя показывающего DION гостю не отдаёт — тогда «…так как участник показывает свой экран»).
+
+По умолчанию работает Живой экран (история 7.1): выведенный по команде показ не гаснет, а висит до конца встречи (или пока его не выключат) и сам перерисовывается, когда в журнале появляются задачи, решения, темы или цель — новых команд не нужно. Задержка от события до перерисовки пишется в журнал (`show.updated`) и в протокол (цель — не больше 3 с). С `LIVE_BOARD=0` — прежнее поведение: показ держится 30 секунд и гаснет.
 
 Если после перезапуска в той же комнате предыдущая встреча не была завершена (в её `events.jsonl` есть `meeting.joined`, но нет `meeting.left`), она продолжается в своём каталоге, а не в новом.
 
@@ -60,7 +67,7 @@ docker run --rm --shm-size=1g --stop-timeout 30 -e TZ=Europe/Moscow -e ROOM_URL=
 
 Ассистент читает чат встречи и отвечает в него:
 
-- ответы на голосовые команды дублируются в чат: список задач, хронология, подтверждение «Добавил: …», причина отклонённой команды;
+- ответы на голосовые команды дублируются в чат: список задач, хронология, подтверждение «Добавил: …», «Выполнил: …» при закрытии задачи (FR-18), причина отклонённой команды — в чат отвечает любая отклонённая команда, включая голосовую (FR-11, правка 19.11.2026);
 - команды пишутся в чат с префикса «друг» (или «@друг»): «друг, покажи задачи», «друг, добавь задачу: Пётр обновит презентацию к понедельнику», «друг, хронология»; сообщение без префикса ассистент игнорирует — чат не источник задач, задачи из него извлекаются только из речи;
 - при выходе ассистент отправляет в чат итоги встречи (цель, задачи, решения).
 
@@ -87,10 +94,10 @@ docker run --rm --shm-size=1g --stop-timeout 30 --entrypoint node \
 ```sh
 # терминал 1: слушатель (вход через TALKER_LEAD_SECONDS секунд тишины в начале WAV)
 # TZ — часовой пояс для времени в протоколе; friend join передаёт его сам
-docker run --rm --shm-size=1g --stop-timeout 30 -e TZ=Europe/Moscow -e LISTEN_SECONDS=120 -v "$PWD/out:/out" dion-listener
+docker run --rm --shm-size=1g --stop-timeout 30 -e TZ=Europe/Moscow -e LISTEN_SECONDS=120 -e ROOM_URL=https://dion.vc/event/dvzhdanov-agent -v "$PWD/out:/out" dion-listener
 
 # терминал 2: говорун
-docker run --rm --shm-size=1g --stop-timeout 30 --entrypoint node -v "$PWD/out:/out" dion-listener /app/tools/talker.mjs
+docker run --rm --shm-size=1g --stop-timeout 30 --entrypoint node -e ROOM_URL=https://dion.vc/event/dvzhdanov-agent -v "$PWD/out:/out" dion-listener /app/tools/talker.mjs
 ```
 
 Переменные окружения:
@@ -115,11 +122,11 @@ docker run --rm --shm-size=1g --stop-timeout 30 --entrypoint node -v "$PWD/out:/
 
 ```sh
 # подключить слушателя к комнате (ожидает входа в логах до 90 с)
-bin/friend join https://dion.vc/event/dvzhdanov-1
-bin/friend join https://dion.vc/event/dvzhdanov-1 --name "Запись встречи (ИИ)"
+bin/friend join https://dion.vc/event/dvzhdanov-agent
+bin/friend join https://dion.vc/event/dvzhdanov-agent --name "Запись встречи (ИИ)"
 
 # тихий режим: только слушает и протоколирует, ничего не говорит в комнату (SILENT=1)
-bin/friend join https://dion.vc/event/dvzhdanov-1 --silent
+bin/friend join https://dion.vc/event/dvzhdanov-agent --silent
 
 # кто в комнатах: состояние, длительность встречи, фразы, задачи
 bin/friend status
@@ -128,14 +135,14 @@ bin/friend status
 bin/friend list 5
 
 # открыть protocol.md последней встречи комнаты (или каталога встречи)
-bin/friend open dvzhdanov-1
+bin/friend open dvzhdanov-agent
 bin/friend open 20261118-0703-evasileva
 
 # логи контейнера (Ctrl-C — выйти)
-bin/friend logs dvzhdanov-1
+bin/friend logs dvzhdanov-agent
 
 # остановить одного или всех
-bin/friend stop dvzhdanov-1
+bin/friend stop dvzhdanov-agent
 bin/friend stop all
 ```
 
@@ -153,17 +160,34 @@ node bin/panel.mjs   # PANEL_HOST / PANEL_PORT — адрес и порт (по 
 
 ## Проверка
 
-Автотестов нет: проверка — прогон в комнате `dvzhdanov-1` с «говоруном» и разбор `out/`. Стенды точности на размеченных данных (без звука):
+Автотестов нет: проверка — прогон в комнате `dvzhdanov-agent` с «говоруном» и разбор `out/`. Стенды точности на размеченных данных (без звука):
 
 ```sh
-docker run --rm --entrypoint node dion-listener /app/tools/eval-tasks.mjs      # извлечение задач (SM-2)
-docker run --rm --entrypoint node dion-listener /app/tools/eval-activator.mjs  # Активатор (NFR-3)
+docker run --rm --entrypoint node dion-listener /app/tools/eval-tasks.mjs      # извлечение задач (SM-2) и автозакрытие из речи (SM-C4, 0 ложных); код выхода 1 — пороги не выдержаны или ошибки проверки
+docker run --rm --entrypoint node dion-listener /app/tools/eval-tasks-offline.mjs # сверка результатов eval-tasks на двойнике без сети
+docker run --rm --entrypoint node dion-listener /app/tools/eval-activator.mjs  # Активатор (NFR-3), закрытие Командой (FR-18)
+docker run --rm --entrypoint node dion-listener /app/tools/eval-close-command.mjs # закрытие Задачи: журнал, чат, replay, Протокол (7.5)
+docker run --rm --entrypoint node dion-listener /app/tools/eval-close-speech.mjs # автозакрытие из речи: окно экстрактора, дубли, replay (7.6)
+docker run --rm --entrypoint node dion-listener /app/tools/eval-show-reject.mjs    # отказ на занятый экран без ожидания, чат на любой отказ, старые журналы (7.4)
+docker run --rm --entrypoint node dion-listener /app/tools/eval-live-board.mjs     # Живой экран без таймера, сам перерисовывается, LIVE_BOARD=0 (7.1)
+docker build -t dion-listener-r2 . && docker run --rm --entrypoint node dion-listener-r2 /app/tools/eval-speaker-restart.mjs # восстановление говорящего после перезапуска: без дублей, неоднозначные не тронуты (R-2)
+docker run --rm --shm-size=1g --entrypoint node dion-listener /app/tools/eval-canvas-layout.mjs # раскладка общего кадра на реальном canvas (7.2)
+docker build -t dion-listener-r1 . && docker run --rm --shm-size=1g --entrypoint node dion-listener-r1 /app/tools/eval-audio-capture-reconnect.mjs # восстановление захвата звука: смена srcObject и трека, пауза без трека, без дублей, фактическая очистка единого контекста (R-1)
+```
+
+Стенд ASR-подсказки (истории 8.1/8.2) обращается к ASR на хосте, читает код из `tools/`, а генерируемый звук из `out/`, поэтому оба каталога монтируют поверх образа:
+
+```sh
+node tools/asr-hint-samples.mjs                                       # на хосте: синтез TTS (не повторяется) + PCM-искажения (шум/паузы/клипы) → out/asr-hint/
+docker run --rm --entrypoint node -v "$PWD/tools:/app/tools" -v "$PWD/out:/app/out" \
+  -e ASR_URL=http://host.docker.internal:11234 \
+  dion-listener /app/tools/eval-asr-hint.mjs                          # подсказка vs без неё на 12 синтетических wav (8.2); метрики ASR и детектора разделены; вывод — out/eval-asr-hint-2026-11-19-dist.txt
 ```
 
 ## Известные ограничения
 
 - DION присылает звук всех участников одним микшированным треком: одновременная речь двух людей сливается в одну фразу или теряется, говорящий для неё определяется по смыслу («предп.»).
-- Если DION пересоздаст аудиотрек при переподключении, захват звука не переподключается.
+- Если DION пересоздаст аудиотрек при переподключении, захват переподключается сам (без перезапуска встречи): единый AudioContext и один AudioWorklet на весь захват, смена только источника у него; пауза без трека — тишина и `capture.stalled`, звук возвращается сам. Проверено офлайн-стендом `tools/eval-audio-capture-reconnect.mjs` (67 проверок, в том числе пауза без трека и отсутствие дублей); в живом DION приёмка ещё не пройдена.
 - Название встречи DION для гостя не показывает — цель встречи берётся из сказанного в начале или выводится из разговора.
 - Стенды точности — синтетические диалоги; на реальных встречах замер стоит повторить.
 

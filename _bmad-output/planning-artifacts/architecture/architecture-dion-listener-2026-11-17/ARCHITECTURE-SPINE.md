@@ -139,7 +139,7 @@ flowchart TD
 | Файлы встречи | `out/<YYYYMMDD-HHMM>-<комната>/`: `events.jsonl`, `transcript.md`, `protocol.md`, `NN-*.png`. |
 | Конфигурация | Только переменные окружения: `ROOM_URL`, `GUEST_NAME`, `LLM_URL`, `LLM_MODEL`, `ASR_URL`, `ASR_MODEL`. |
 | Логи и тексты | На русском, с префиксом `[<модуль>]`. |
-| Проверка | Прогон в `dvzhdanov-1` и разбор `out/`. |
+| Проверка | Прогон с `ROOM_URL=https://dion.vc/event/dvzhdanov-agent` и разбор `out/`. |
 
 ## Стек
 

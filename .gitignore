@@ -16,3 +16,6 @@ node_modules/
 _bmad/
 .claude/skills/
 .claude/settings.local.json
+
+# Генерируемое стендом 8.2: чистые wav-синтезы (исторический каталог; новые — в out/asr-hint)
+tools/eval/asr-hint/
